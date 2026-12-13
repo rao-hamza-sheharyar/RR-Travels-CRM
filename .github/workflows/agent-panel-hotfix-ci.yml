@@ -1,0 +1,308 @@
+name: Agent Panel Hotfix CI
+
+on:
+  push:
+    branches:
+      - hotfix/agent-panel-simplicity-and-stability
+  workflow_dispatch:
+
+jobs:
+  hotfix-ci:
+    name: Agent panel hotfix verification
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: travel_crm_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      APP_ENV: testing
+      APP_DEBUG: false
+      APP_URL: http://localhost
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: travel_crm_test
+      DB_USERNAME: root
+      DB_PASSWORD: root
+      CACHE_STORE: array
+      CACHE_DRIVER: array
+      SESSION_DRIVER: array
+      QUEUE_CONNECTION: sync
+      MAIL_MAILER: array
+      BROADCAST_CONNECTION: log
+      LOG_CHANNEL: stack
+      STRIPE_KEY: pk_test_disabled
+      STRIPE_SECRET: sk_test_disabled
+      STRIPE_WEBHOOK_SECRET: whsec_disabled
+      WHATSAPP_ACCESS_TOKEN: disabled
+      WHATSAPP_PHONE_NUMBER_ID: disabled
+      DUALHOOK_API_KEY: disabled
+      TWILIO_ACCOUNT_SID: disabled
+      TWILIO_AUTH_TOKEN: disabled
+
+    steps:
+      - name: Checkout hotfix branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: bcmath, ctype, curl, dom, fileinfo, gd, intl, mbstring, mysql, pdo_mysql, tokenizer, xml, zip
+          coverage: none
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Cache Composer dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.composer/cache/files
+          key: ${{ runner.os }}-composer-${{ hashFiles('composer.lock') }}
+          restore-keys: ${{ runner.os }}-composer-
+
+      - name: Prepare isolated Laravel environment
+        run: |
+          cat > .env <<'EOF'
+          APP_NAME="RR Travels CRM Hotfix CI"
+          APP_ENV=testing
+          APP_KEY=
+          APP_DEBUG=false
+          APP_URL=http://localhost
+          LOG_CHANNEL=stack
+          DB_CONNECTION=mysql
+          DB_HOST=127.0.0.1
+          DB_PORT=3306
+          DB_DATABASE=travel_crm_test
+          DB_USERNAME=root
+          DB_PASSWORD=root
+          CACHE_STORE=array
+          CACHE_DRIVER=array
+          SESSION_DRIVER=array
+          QUEUE_CONNECTION=sync
+          MAIL_MAILER=array
+          BROADCAST_CONNECTION=log
+          STRIPE_KEY=pk_test_disabled
+          STRIPE_SECRET=sk_test_disabled
+          STRIPE_WEBHOOK_SECRET=whsec_disabled
+          WHATSAPP_ACCESS_TOKEN=disabled
+          WHATSAPP_PHONE_NUMBER_ID=disabled
+          DUALHOOK_API_KEY=disabled
+          TWILIO_ACCOUNT_SID=disabled
+          TWILIO_AUTH_TOKEN=disabled
+          EOF
+          mkdir -p storage/test-results storage/logs bootstrap/cache
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist
+
+      - name: Generate app key
+        run: php artisan key:generate
+
+      - name: PHP syntax checks for hotfix files
+        run: |
+          php -l app/Http/Controllers/InquiryController.php
+          php -l app/Http/Controllers/WhatsappController.php
+          php -l app/Console/Commands/LinkAssignedWhatsappLeads.php
+          php -l database/migrations/2026_07_08_000001_add_agent_inquiry_whatsapp_performance_indexes.php
+          php -l tests/Feature/AgentInquiryWhatsappLinkingTest.php
+
+      - name: Fresh migrations
+        run: php artisan migrate:fresh --force
+
+      - name: Route list
+        run: php artisan route:list | tee storage/test-results/route-list.log
+
+      - name: Focused agent hotfix tests
+        run: |
+          set -o pipefail
+          php artisan test --filter=AgentInquiryWhatsappLinkingTest \
+            --log-junit storage/test-results/focused-agent-hotfix.xml \
+            2>&1 | tee storage/test-results/focused-agent-hotfix.log
+
+      - name: Relevant existing ownership and WhatsApp tests
+        run: |
+          set -o pipefail
+          php artisan test --filter='RoleBasedAccessControlTest|WhatsappSendPermissionTest|WhatsappUnsupportedMessageRepairTest|WhatsappInquiryLeadSyncTest|LeadPhoneDedupeTest' \
+            --log-junit storage/test-results/relevant-existing.xml \
+            2>&1 | tee storage/test-results/relevant-existing.log
+
+      - name: Complete Laravel suite on hotfix branch
+        id: hotfix_suite
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          php artisan test \
+            --log-junit storage/test-results/full-suite-hotfix.xml \
+            2>&1 | tee storage/test-results/full-suite-hotfix.log
+          echo ${PIPESTATUS[0]} > storage/test-results/full-suite-hotfix.exit
+          exit 0
+
+      - name: Migration rollback and rerun
+        run: |
+          php artisan migrate:rollback --step=1 --force
+          php artisan migrate --force
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build | tee storage/test-results/npm-build.log
+
+      - name: Establish demo-bug-fixes baseline suite
+        id: baseline_suite
+        continue-on-error: true
+        run: |
+          set -e
+          git worktree add ../demo-bug-fixes-baseline origin/demo-bug-fixes
+          cd ../demo-bug-fixes-baseline
+          mkdir -p storage/test-results storage/logs bootstrap/cache
+          cat > .env <<'EOF'
+          APP_NAME="RR Travels CRM Baseline CI"
+          APP_ENV=testing
+          APP_KEY=
+          APP_DEBUG=false
+          APP_URL=http://localhost
+          LOG_CHANNEL=stack
+          DB_CONNECTION=mysql
+          DB_HOST=127.0.0.1
+          DB_PORT=3306
+          DB_DATABASE=travel_crm_baseline
+          DB_USERNAME=root
+          DB_PASSWORD=root
+          CACHE_STORE=array
+          CACHE_DRIVER=array
+          SESSION_DRIVER=array
+          QUEUE_CONNECTION=sync
+          MAIL_MAILER=array
+          BROADCAST_CONNECTION=log
+          STRIPE_KEY=pk_test_disabled
+          STRIPE_SECRET=sk_test_disabled
+          STRIPE_WEBHOOK_SECRET=whsec_disabled
+          WHATSAPP_ACCESS_TOKEN=disabled
+          WHATSAPP_PHONE_NUMBER_ID=disabled
+          DUALHOOK_API_KEY=disabled
+          TWILIO_ACCOUNT_SID=disabled
+          TWILIO_AUTH_TOKEN=disabled
+          EOF
+          composer install --no-interaction --prefer-dist
+          php artisan key:generate
+          mysql -h 127.0.0.1 -uroot -proot -e 'DROP DATABASE IF EXISTS travel_crm_baseline; CREATE DATABASE travel_crm_baseline;'
+          php artisan migrate:fresh --force
+          set +e
+          set -o pipefail
+          php artisan test --log-junit storage/test-results/full-suite-baseline.xml 2>&1 | tee storage/test-results/full-suite-baseline.log
+          status=${PIPESTATUS[0]}
+          echo "$status" > storage/test-results/full-suite-baseline.exit
+          mkdir -p ../travel-crm-clean/storage/test-results/baseline
+          cp storage/test-results/full-suite-baseline.* ../travel-crm-clean/storage/test-results/baseline/ || true
+          if [ -f storage/logs/laravel.log ]; then cp storage/logs/laravel.log ../travel-crm-clean/storage/test-results/baseline/laravel-baseline.log; fi
+          exit 0
+
+      - name: Compare hotfix failures with demo-bug-fixes baseline
+        if: always()
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          root = Path('storage/test-results')
+          def failures(path):
+              if not path.exists():
+                  return {'__missing_junit__'}
+              found = set()
+              try:
+                  tree = ET.parse(path)
+              except ET.ParseError as exc:
+                  return {f'__junit_parse_error__:{exc}'}
+              for case in tree.iter('testcase'):
+                  if list(case.findall('failure')) or list(case.findall('error')):
+                      name = case.attrib.get('name', 'unknown')
+                      klass = case.attrib.get('classname', '')
+                      found.add(f'{klass}::{name}' if klass else name)
+              return found
+
+          hotfix = failures(root / 'full-suite-hotfix.xml')
+          baseline = failures(root / 'baseline' / 'full-suite-baseline.xml')
+          new = sorted(hotfix - baseline)
+          fixed = sorted(baseline - hotfix)
+          (root / 'hotfix-failures.txt').write_text('
+'.join(sorted(hotfix)) + ('
+' if hotfix else ''))
+          (root / 'baseline-failures.txt').write_text('
+'.join(sorted(baseline)) + ('
+' if baseline else ''))
+          (root / 'new-regressions-vs-baseline.txt').write_text('
+'.join(new) + ('
+' if new else ''))
+          (root / 'fixed-baseline-failures.txt').write_text('
+'.join(fixed) + ('
+' if fixed else ''))
+          print(f'hotfix_failures={len(hotfix)}')
+          print(f'baseline_failures={len(baseline)}')
+          print(f'new_regressions={len(new)}')
+          PY
+
+      - name: Summarize CI results
+        if: always()
+        run: |
+          HOTFIX_EXIT=$(cat storage/test-results/full-suite-hotfix.exit 2>/dev/null || echo "missing")
+          BASELINE_EXIT=$(cat storage/test-results/baseline/full-suite-baseline.exit 2>/dev/null || echo "missing")
+          NEW_REGRESSIONS=$(wc -l < storage/test-results/new-regressions-vs-baseline.txt 2>/dev/null || echo "missing")
+          {
+            echo "## Agent Panel Hotfix CI"
+            echo ""
+            echo "- Focused hotfix test: see artifact \`focused-agent-hotfix.log\`"
+            echo "- Relevant existing tests: see artifact \`relevant-existing.log\`"
+            echo "- Hotfix full suite exit: \`${HOTFIX_EXIT}\`"
+            echo "- demo-bug-fixes baseline full suite exit: \`${BASELINE_EXIT}\`"
+            echo "- New regressions versus baseline: \`${NEW_REGRESSIONS}\`"
+            echo "- Migration rollback/rerun: completed before frontend build if this step exists"
+            echo "- Frontend build: see artifact \`npm-build.log\`"
+            echo ""
+            echo "### New regressions versus baseline"
+            cat storage/test-results/new-regressions-vs-baseline.txt 2>/dev/null || true
+            echo ""
+            echo "### Hotfix failures tail"
+            tail -80 storage/test-results/full-suite-hotfix.log 2>/dev/null || true
+            echo ""
+            echo "### Baseline failures tail"
+            tail -80 storage/test-results/baseline/full-suite-baseline.log 2>/dev/null || true
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-panel-hotfix-test-results
+          path: |
+            storage/test-results/**
+            storage/logs/laravel.log
+          if-no-files-found: ignore
+
+      - name: Fail on new hotfix regressions
+        if: always()
+        run: |
+          if [ -s storage/test-results/new-regressions-vs-baseline.txt ]; then
+            echo "New hotfix regressions were found compared with demo-bug-fixes baseline:"
+            cat storage/test-results/new-regressions-vs-baseline.txt
+            exit 1
+          fi
+          echo "No new full-suite regressions versus demo-bug-fixes baseline."

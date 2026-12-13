@@ -1,0 +1,109 @@
+name: Booking Invoice Sync Tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo_sqlite, openssl, sodium
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - run: cp .env.example .env
+      - run: php artisan key:generate
+      - run: touch database/database.sqlite
+      - run: php -l app/Console/Commands/PurgeExpiredTelnyxCallRecordings.php
+      - run: php -l app/Http/Controllers/AdvancedFinanceController.php
+      - run: php -l app/Http/Controllers/BookingFileController.php
+      - run: php -l app/Http/Controllers/CallRecordingController.php
+      - run: php -l app/Http/Controllers/FinanceController.php
+      - run: php -l app/Http/Controllers/TelnyxWebhookController.php
+      - run: php -l app/Http/Controllers/TelnyxWhatsappController.php
+      - run: php -l app/Http/Middleware/InjectBookingAirlineCatalog.php
+      - run: php -l app/Http/Middleware/InjectBookingFilesPanel.php
+      - run: php -l app/Http/Middleware/InjectFinanceInvoiceNavigationFix.php
+      - run: php -l app/Http/Middleware/InjectWhatsappWebLayout.php
+      - run: php -l app/Http/Middleware/NormalizeInvoicePassengerRows.php
+      - run: php -l app/Http/Middleware/RefreshBookingDocumentsAfterUpdate.php
+      - run: php -l app/Jobs/DownloadTelnyxCallRecording.php
+      - run: php -l app/Jobs/ProcessTelnyxWebhook.php
+      - run: php -l app/Services/BookingDocumentService.php
+      - run: php -l app/Services/CallRecordingAuditService.php
+      - run: php -l app/Services/CallRecordingStorageService.php
+      - run: php -l app/Services/FinanceDashboardService.php
+      - run: php -l app/Services/FinanceLedgerService.php
+      - run: php -l app/Services/TelnyxCallRecordingService.php
+      - run: php -l app/Services/TelnyxMessagingService.php
+      - run: php -l app/Services/TelnyxVoiceService.php
+      - run: php -l app/Services/TelnyxWebhookProcessor.php
+      - run: php -l app/Services/TelnyxWebhookVerifier.php
+      - run: php -l app/Services/TwilioMessagingService.php
+      - run: php -l app/Services/TwilioVoiceService.php
+      - run: php -l bootstrap/app.php
+      - run: php -l config/telnyx.php
+      - run: php -l database/migrations/2026_07_18_130000_create_booking_files_table.php
+      - run: php -l database/migrations/2026_07_18_160000_create_advanced_finance_ledgers.php
+      - run: php -l database/migrations/2026_07_21_160000_create_telnyx_webhook_events.php
+      - run: php -l database/migrations/2026_07_22_120000_create_telnyx_call_recording_privacy_tables.php
+      - run: php -l database/migrations/2026_07_23_150000_expand_airline_name_columns.php
+      - run: php -l routes/api.php
+      - run: php -l routes/telnyx.php
+      - run: php -l tests/Feature/AdvancedFinanceLedgerTest.php
+      - run: php -l tests/Feature/AdvancedFinanceUiRegressionTest.php
+      - run: php -l tests/Feature/BookingAirlineCatalogTest.php
+      - run: php -l tests/Feature/BookingFileRecordsTest.php
+      - run: php -l tests/Feature/BookingFileUploadUiRegressionTest.php
+      - run: php -l tests/Feature/InvoicePassengerRowsNormalizationTest.php
+      - run: php -l tests/Feature/LiveBookingInvoiceSyncTest.php
+      - run: php -l tests/Feature/FinanceClientBookingsRuntimeGuardTest.php
+      - run: php -l tests/Feature/TelnyxOmnichannelTest.php
+      - run: php -l tests/Feature/TelnyxCallRecordingPrivacyTest.php
+      - run: php -l tests/Feature/WhatsappWebLayoutTest.php
+      - run: node --check public/js/booking-airline-catalog-v1.js
+      - run: node --check public/js/booking-files-panel-v1.js
+      - run: node --check public/js/finance-client-bookings-rescue-v3.js
+      - run: node --check public/js/finance-ledger-suite-v1.js
+      - run: node --check public/js/whatsapp-web-layout-v1.js
+      - run: php artisan test tests/Feature/TelnyxOmnichannelTest.php tests/Feature/TelnyxCallRecordingPrivacyTest.php
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: database/database.sqlite
+          CACHE_STORE: array
+          SESSION_DRIVER: array
+          QUEUE_CONNECTION: sync
+      - run: php artisan test tests/Feature/AdvancedFinanceLedgerTest.php tests/Feature/AdvancedFinanceUiRegressionTest.php
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: database/database.sqlite
+          CACHE_STORE: array
+          SESSION_DRIVER: array
+          QUEUE_CONNECTION: sync
+      - run: php artisan test tests/Feature/InvoicePassengerRowsNormalizationTest.php
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: database/database.sqlite
+          CACHE_STORE: array
+          SESSION_DRIVER: array
+          QUEUE_CONNECTION: sync
+      - run: php artisan test tests/Feature/WhatsappWebLayoutTest.php tests/Feature/BookingAirlineCatalogTest.php tests/Feature/BookingFileRecordsTest.php tests/Feature/BookingFileUploadUiRegressionTest.php tests/Feature/LiveBookingInvoiceSyncTest.php tests/Feature/FinanceClientBookingsRuntimeGuardTest.php
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: database/database.sqlite
+          CACHE_STORE: array
+          SESSION_DRIVER: array
+          QUEUE_CONNECTION: sync

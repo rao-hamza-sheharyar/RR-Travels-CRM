@@ -1,0 +1,1819 @@
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Services\CurrentTelnyxLeadScope;
+use App\Repositories\CrmRepository;
+use App\Services\AuditLogger;
+use App\Services\BookingDocumentService;
+use App\Services\CrmOverviewService;
+use App\Services\DraftLifecycleService;
+use App\Services\NotificationEngine;
+use App\Services\LeadInquiryService;
+use App\Services\RbacService;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
+use InvalidArgumentException;
+
+class CrmController extends Controller
+{
+    private const LEAD_STAGES = ['New Lead', 'Quoted', 'Negotiation', 'Payment Pending', 'Ticket Issued', 'Completed'];
+
+    public function __construct(
+        private AuditLogger $audit,
+        private NotificationEngine $notifications,
+        private CrmRepository $records,
+        private CrmOverviewService $overview,
+    ) {}
+
+    private array $resources = [
+        'leads' => 'crm_leads',
+        'customers' => 'crm_customers',
+        'packages' => 'travel_packages',
+        'bookings' => 'bookings',
+        'tasks' => 'crm_tasks',
+        'payments' => 'payments',
+        'airline-quotes' => 'airline_quotes',
+        'visa-cases' => 'visa_cases',
+        'commissions' => 'commissions',
+    ];
+
+    public function overview(Request $request): JsonResponse
+    {
+        return response()->json($this->overview->summary($request->only(['period', 'date_from', 'date_to'])));
+    }
+
+    public function index(Request $request, string $resource): JsonResponse
+    {
+        $this->authorizeResource($request, $resource, 'read');
+        $table = $this->table($resource);
+        $draftIds = app(DraftLifecycleService::class)->activeDraftIds($resource);
+        $records = $this->records->list($table)->reject(fn ($record) => $draftIds->contains((int) ($record->id ?? 0)))->values();
+        // CURRENT_TELNYX_MAIN_LEADS:
+        // Main Leads screen displays only records linked to the
+        // current Telnyx WhatsApp integration.
+        if ($resource === 'leads') {
+            $currentTelnyxLeadIds = CurrentTelnyxLeadScope::ids();
+
+            $records = $records
+                ->filter(
+                    fn ($record): bool =>
+                        $currentTelnyxLeadIds->contains(
+                            (int) ($record->id ?? 0)
+                        )
+                )
+                ->values();
+        }
+
+        if ($resource === 'bookings' && Schema::hasColumn('bookings', 'deleted_at')) {
+            $records = $records->filter(fn ($record) => blank($record->deleted_at ?? null))->values();
+        }
+        if ($resource === 'bookings') {
+            $records = $records->filter(fn ($record) => ! in_array(strtolower((string) ($record->status ?? '')), ['draft', 'deleted', 'archived'], true))->values();
+        }
+
+        if ($resource === 'leads' && ! $request->user()?->canViewAllInquiries()) {
+            $user = $request->user();
+            $records = $records->filter(fn ($record) =>
+                (int) ($record->assigned_agent_id ?? 0) === (int) $user->id
+            )->values();
+        }
+
+        if ($resource === 'bookings') {
+            $records = $this->filterAgentBookingRecords($records, $request);
+            $records = $this->enrichBookingRecords($records);
+        }
+
+        if ($resource === 'payments') {
+            $records = $this->enrichPaymentRecords($records);
+            $records = $records->filter(fn ($record) => empty($record['booking_archived'] ?? false))->values();
+            $records = $this->filterAgentPaymentRecords($records, $request);
+        }
+
+        return response()->json($records);
+    }
+
+
+    public function bookingsManager(Request $request): JsonResponse
+    {
+        $this->authorizeResource($request, 'bookings', 'read');
+        abort_unless(Schema::hasTable('bookings'), 404, 'Bookings table is not available.');
+
+        $columns = Schema::getColumnListing('bookings');
+        $has = fn (string $column): bool => in_array($column, $columns, true);
+        $perPage = (int) $request->query('per_page', 25);
+        $perPage = in_array($perPage, [25, 50, 100], true) ? $perPage : 25;
+        $page = max(1, (int) $request->query('page', 1));
+        $status = strtolower(trim((string) $request->query('status', 'all')));
+        $search = trim((string) $request->query('search', ''));
+        $agent = trim((string) $request->query('agent', ''));
+        $service = trim((string) $request->query('service', ''));
+        $dateFrom = trim((string) $request->query('date_from', ''));
+        $dateTo = trim((string) $request->query('date_to', ''));
+
+        $query = DB::table('bookings')->select('bookings.*');
+        $this->scopeBookingsForUser($query, $request, 'bookings');
+
+        if ($search !== '') {
+            $searchColumns = array_values(array_filter([
+                'booking_no', 'customer_name', 'customer_phone', 'phone_no', 'customer_email', 'email', 'name', 'postal_code', 'destination_airport', 'visa_destination_country', 'hotel_city', 'hotel_country',
+            ], $has));
+            if ($searchColumns !== []) {
+                $query->where(function ($inner) use ($searchColumns, $search): void {
+                    foreach ($searchColumns as $column) {
+                        $inner->orWhere("bookings.{$column}", 'like', "%{$search}%");
+                    }
+                });
+            }
+        }
+
+        if ($agent !== '' && $has('agent_name')) {
+            $query->where('bookings.agent_name', $agent);
+        }
+
+        if ($service !== '' && $has('services')) {
+            $query->where('bookings.services', 'like', "%{$service}%");
+        }
+
+        $bookingDateColumn = $has('booking_date') ? 'booking_date' : ($has('created_at') ? 'created_at' : null);
+        if ($dateFrom !== '' && $bookingDateColumn) {
+            $query->whereDate("bookings.{$bookingDateColumn}", '>=', $dateFrom);
+        }
+        if ($dateTo !== '' && $bookingDateColumn) {
+            $query->whereDate("bookings.{$bookingDateColumn}", '<=', $dateTo);
+        }
+
+        $travelColumns = array_values(array_filter([
+            'departure_date', 'visa_expected_travel_date', 'hotel_check_in_date', 'transport_pickup_date', 'booking_date', 'created_at',
+        ], $has));
+        $travelExpr = $travelColumns === []
+            ? 'bookings.id'
+            : 'COALESCE('.implode(', ', array_map(fn (string $column): string => "bookings.{$column}", $travelColumns)).')';
+        $today = now()->toDateString();
+
+        $totalColumns = array_values(array_filter(['total_amount', 'sale_price', 'passenger_total', 'visa_total_amount', 'hotel_total_amount', 'transport_total_amount'], $has));
+        $totalExpr = $totalColumns === []
+            ? '0'
+            : 'COALESCE('.implode(', ', array_map(fn (string $column): string => "NULLIF(bookings.{$column}, 0)", $totalColumns)).', 0)';
+        $paidExpr = $has('paid_amount') ? 'COALESCE(bookings.paid_amount, 0)' : '0';
+
+        match ($status) {
+            'today' => $bookingDateColumn ? $query->whereDate("bookings.{$bookingDateColumn}", $today) : null,
+            'upcoming' => $query->whereRaw("DATE({$travelExpr}) >= ?", [$today]),
+            'past' => $query->whereRaw("DATE({$travelExpr}) < ?", [$today]),
+            'pending_payment' => $query->whereRaw("{$totalExpr} > {$paidExpr}"),
+            'paid' => $query->whereRaw("{$totalExpr} > 0 AND {$paidExpr} >= {$totalExpr}"),
+            'draft' => $query->where(function ($inner) use ($has): void {
+                if ($has('status')) {
+                    $inner->whereIn(DB::raw('LOWER(bookings.status)'), ['draft', 'deleted', 'archived']);
+                }
+                if ($has('deleted_at')) {
+                    $inner->orWhereNotNull('bookings.deleted_at');
+                }
+            }),
+            'cancelled' => $has('status') ? $query->whereRaw('LOWER(bookings.status) = ?', ['cancelled']) : null,
+            default => null,
+        };
+
+        $total = (clone $query)->count();
+        $rows = $query
+            ->orderByDesc($has('booking_date') ? 'bookings.booking_date' : 'bookings.id')
+            ->orderByDesc('bookings.id')
+            ->forPage($page, $perPage)
+            ->get();
+
+        $enriched = $this->enrichBookingRecords($rows)->map(fn (array $booking): array => $this->formatBookingManagerRow($booking, $request))->values();
+
+        $agentsQuery = $has('agent_name')
+            ? DB::table('bookings')->whereNotNull('agent_name')->where('agent_name', '<>', '')
+            : null;
+        if ($agentsQuery) {
+            $this->scopeBookingsForUser($agentsQuery, $request, 'bookings');
+        }
+        $agents = $agentsQuery
+            ? $agentsQuery->distinct()->orderBy('agent_name')->pluck('agent_name')->values()
+            : collect();
+
+        return response()->json([
+            'data' => $enriched,
+            'meta' => [
+                'page' => $page,
+                'per_page' => $perPage,
+                'total' => $total,
+                'last_page' => max(1, (int) ceil($total / $perPage)),
+            ],
+            'filters' => [
+                'agents' => $agents,
+                'services' => ['Flight', 'Visa', 'Hotel', 'Transportation'],
+            ],
+        ]);
+    }
+
+    public function store(Request $request, string $resource): JsonResponse
+    {
+        $this->authorizeResource($request, $resource, 'create');
+        $this->hydratePaymentRequest($request, $resource);
+        $table = $this->table($resource);
+        $validated = $this->validated($request, $resource);
+        $paymentRows = $resource === 'bookings' ? ($validated['payment_rows'] ?? []) : null;
+        $passengerRows = $resource === 'bookings' ? ($validated['passengers'] ?? []) : null;
+        unset($validated['payment_rows'], $validated['passengers']);
+        $this->redactCardInput($request, $paymentRows);
+        $data = $this->onlyExistingColumns($table, $this->normalizeRelationships($resource, $validated, $passengerRows));
+        if ($resource === 'bookings') {
+            $data = $this->applyAuthenticatedBookingOwner($data, $request);
+        }
+        $record = DB::transaction(function () use ($table, $data, $resource, $paymentRows, $passengerRows): array {
+            $created = $this->records->create($table, $data);
+            if ($resource === 'bookings') {
+                $this->syncBookingPassengers($created, $passengerRows ?? []);
+            }
+
+            return $resource === 'bookings'
+                ? $this->syncBookingPaymentRows($created, $paymentRows ?? [])
+                : $created;
+        });
+        $this->audit->log($request, $resource.'.created', $table, (int) $record['id'], null, $record);
+        $this->dispatchNotificationEvent($resource, $record);
+
+        if ($resource === 'bookings') {
+            app(LeadInquiryService::class)->markConvertedFromBooking($record);
+            try {
+                app(BookingDocumentService::class)->ensureForBooking((int) $record['id']);
+            } catch (\Throwable $exception) {
+                Log::error('Booking document generation failed.', [
+                    'booking_id' => $record['id'],
+                    'message' => $exception->getMessage(),
+                ]);
+
+                if (in_array($request->user()?->role, ['Super Admin', 'Admin'], true)) {
+                    $record['receipt_warning'] = 'Receipt/invoice generation failed. A Super Admin can repair it from the booking documents command.';
+                }
+            }
+        }
+
+        return response()->json($record, 201);
+    }
+
+    public function update(Request $request, string $resource, int $id): JsonResponse
+    {
+        $this->authorizeResource($request, $resource, 'update');
+        if ($resource === 'leads') {
+            $this->authorizeLeadAccess($request, $id);
+        }
+        if ($resource === 'bookings') {
+            $this->authorizeBookingAccess($request, $id);
+        }
+        $this->hydratePaymentRequest($request, $resource);
+        $table = $this->table($resource);
+        $existingBooking = null;
+        $usingExistingServicesContext = false;
+        if ($resource === 'bookings' && ! $request->has('services')) {
+            $existingBooking = $this->records->find($table, $id) ?? [];
+            if (filled($existingBooking['services'] ?? null)) {
+                $request->merge(['services' => $existingBooking['services']]);
+                $usingExistingServicesContext = true;
+            }
+        }
+        $validated = $this->validated($request, $resource, true);
+        $hasPaymentRows = $resource === 'bookings' && array_key_exists('payment_rows', $validated);
+        $hasPassengerRows = $resource === 'bookings' && array_key_exists('passengers', $validated);
+        $paymentRows = $hasPaymentRows ? $validated['payment_rows'] : null;
+        $passengerRows = $hasPassengerRows ? $validated['passengers'] : null;
+        unset($validated['payment_rows'], $validated['passengers']);
+        $this->redactCardInput($request, $paymentRows);
+        $data = $this->onlyExistingColumns($table, $this->normalizeRelationships($resource, $validated, $passengerRows));
+        if ($resource === 'bookings') {
+            $data = $this->applyAuthenticatedBookingOwner($data, $request, false);
+            if ($usingExistingServicesContext) {
+                unset($data['services']);
+            }
+            if (! $request->filled('booking_no') || $request->user()?->role === 'Agent') {
+                unset($data['booking_no']);
+            }
+        }
+        if ($resource === 'leads' && ! $request->user()?->canViewAllInquiries()) {
+            unset($data['assigned_agent_id']);
+        }
+        $old = $existingBooking ?? $this->records->find($table, $id) ?? [];
+        $record = DB::transaction(function () use ($table, $id, $data, $resource, $paymentRows, $hasPaymentRows, $passengerRows, $hasPassengerRows): array {
+            $updated = $this->records->update($table, $id, $data);
+            if ($resource === 'bookings' && $hasPassengerRows) {
+                $this->syncBookingPassengers($updated, $passengerRows ?? []);
+                $updated = $this->records->find($table, $id) ?? $updated;
+            }
+
+            return $resource === 'bookings' && $hasPaymentRows
+                ? $this->syncBookingPaymentRows($updated, $paymentRows ?? [])
+                : ($resource === 'bookings' ? $this->enrichBookingRecord($updated) : $updated);
+        });
+        $this->audit->log($request, $resource.'.updated', $table, $id, $old, $record);
+        $this->dispatchNotificationEvent($resource, $record, $old);
+
+        if ($resource === 'bookings') {
+            app(LeadInquiryService::class)->markConvertedFromBooking($record);
+        }
+
+        return response()->json($record);
+    }
+
+    public function destroy(Request $request, string $resource, int $id): JsonResponse
+    {
+        abort_unless(RbacService::normalizeRole($request->user()?->role) === 'Super Admin', 403, 'Only Super Admin can archive CRM data.');
+        $table = $this->table($resource);
+        if ($resource === 'bookings') {
+            $this->authorizeBookingAccess($request, $id);
+        }
+        $old = $this->records->find($table, $id) ?? [];
+
+        if ($resource === 'bookings') {
+            $draft = app(DraftLifecycleService::class)->draft(
+                'bookings',
+                $id,
+                $request->user()?->id,
+                $request->input('reason') ?: 'Booking archived from delete action',
+            );
+            $this->audit->log($request, 'booking.archived_to_drafts', $table, $id, $old, $draft->toArray());
+
+            return response()->json([
+                'deleted' => false,
+                'archived' => true,
+                'draft_id' => $draft->id,
+                'message' => 'Booking and linked records moved to Drafts/Archive.',
+            ]);
+        }
+
+        $this->records->delete($table, $id);
+        $this->audit->log($request, $resource.'.deleted', $table, $id, $old, null);
+
+        return response()->json(['deleted' => true]);
+    }
+
+    private function table(string $resource): string
+    {
+        if (! array_key_exists($resource, $this->resources)) {
+            throw new InvalidArgumentException('Unknown CRM resource.');
+        }
+
+        return $this->resources[$resource];
+    }
+
+    private function onlyExistingColumns(string $table, array $data): array
+    {
+        return array_intersect_key($data, array_flip(Schema::getColumnListing($table)));
+    }
+
+    private function dispatchNotificationEvent(string $resource, array $record, ?array $old = null): void
+    {
+        match ($resource) {
+            'leads' => $this->dispatchLeadNotification($record, $old),
+            'bookings' => $old === null ? $this->notifications->bookingCreated($record) : null,
+            'payments' => $this->becamePaid($record, $old) ? $this->notifications->paymentReceived($record) : null,
+            'airline-quotes' => $old === null ? $this->notifications->quoteSent($record) : null,
+            'visa-cases' => $old !== null ? $this->notifications->visaUpdated($record) : null,
+            default => null,
+        };
+    }
+
+    private function dispatchLeadNotification(array $record, ?array $old = null): void
+    {
+        $owner = (string) ($record['owner'] ?? '');
+        $oldOwner = (string) ($old['owner'] ?? '');
+
+        if ($owner !== '' && $owner !== $oldOwner) {
+            $this->notifications->leadAssigned($record);
+        }
+
+        $stage = (string) ($record['stage'] ?? '');
+        $oldStage = (string) ($old['stage'] ?? '');
+
+        if (in_array($stage, ['Quoted', 'Negotiation', 'Payment Pending'], true) && $stage !== $oldStage) {
+            $this->notifications->quoteSent($record);
+        }
+    }
+
+    private function becamePaid(array $record, ?array $old): bool
+    {
+        return ($record['status'] ?? null) === 'Paid' && ($old['status'] ?? null) !== 'Paid';
+    }
+
+    private function validated(Request $request, string $resource, bool $partial = false): array
+    {
+        if ($resource === 'bookings') {
+            $this->sanitizeBookingServicePayload($request);
+        }
+
+        $sometimes = $partial ? 'sometimes' : 'required';
+        $bookingServices = collect(explode(',', strtolower((string) $request->input('services', ''))))
+            ->map(fn (string $service): string => trim($service))
+            ->filter();
+        $bookingHasService = fn (string $service): bool => $bookingServices->contains(strtolower($service));
+        $bookingHasFlight = $resource === 'bookings' && $bookingHasService('flight');
+        $bookingHasVisa = $resource === 'bookings' && $bookingHasService('visa');
+        $bookingHasHotel = $resource === 'bookings' && $bookingHasService('hotel');
+        $bookingHasTransportation = $resource === 'bookings' && ($bookingHasService('transportation') || $bookingHasService('transport'));
+
+        $rules = match ($resource) {
+            'leads' => [
+                'name' => [$sometimes, 'string', 'max:120'],
+                'company' => ['nullable', 'string', 'max:120'],
+                'phone' => ['nullable', 'string', 'max:60'],
+                'email' => ['nullable', 'email', 'max:160'],
+                'destination' => [$sometimes, 'string', 'max:120'],
+                'stage' => [$sometimes, Rule::in(self::LEAD_STAGES)],
+                'source' => ['nullable', 'string', 'max:80'],
+                'owner' => ['nullable', 'string', 'max:80'],
+                'travel_date' => ['nullable', 'date'],
+                'passenger_count' => ['nullable', 'integer', 'min:1'],
+                'lead_score' => ['nullable', Rule::in(['Low', 'Medium', 'High'])],
+                'value' => ['nullable', 'numeric', 'min:0'],
+                'notes' => ['nullable', 'string'],
+            ],
+            'customers' => [
+                'name' => [$sometimes, 'string', 'max:120'],
+                'phone' => ['nullable', 'string', 'max:60'],
+                'email' => ['nullable', 'email', 'max:160'],
+                'city' => ['nullable', 'string', 'max:80'],
+                'passport_no' => ['nullable', 'string', 'max:80'],
+                'customer_type' => [$sometimes, Rule::in(['Individual', 'Family', 'Corporate', 'VIP'])],
+                'last_trip' => ['nullable', 'string', 'max:120'],
+                'lifetime_value' => ['nullable', 'numeric', 'min:0'],
+                'notes' => ['nullable', 'string'],
+            ],
+            'packages' => [
+                'title' => [$sometimes, 'string', 'max:160'],
+                'destination' => [$sometimes, 'string', 'max:120'],
+                'duration' => [$sometimes, 'string', 'max:80'],
+                'price' => [$sometimes, 'numeric', 'min:0'],
+                'status' => [$sometimes, Rule::in(['Active', 'Draft', 'Paused'])],
+                'includes' => ['nullable', 'string'],
+            ],
+            'bookings' => [
+                'lead_id' => ['nullable', 'integer', 'exists:crm_leads,id'],
+                'booking_no' => ['nullable', 'string', 'max:40'],
+                'booking_date' => [$sometimes, 'date'],
+                'customer_name' => [$sometimes, 'string', 'max:120'],
+                'customer_phone' => [$sometimes, 'string', 'max:80'],
+                'customer_email' => [$partial ? 'sometimes' : 'required', 'email', 'max:160'],
+                'customer_address' => ['nullable', 'string', 'max:180'],
+                'customer_city' => ['nullable', 'string', 'max:120'],
+                'postal_code' => ['nullable', 'string', 'max:40'],
+                'phone_no' => [$partial ? 'sometimes' : 'required_without:customer_phone', 'nullable', 'string', 'max:80'],
+                'source' => [$sometimes, Rule::notIn(['Select Booking Source']), 'string', 'max:80'],
+                'visa_destination_country' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', 'string', 'max:120'],
+                'visa_type' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', 'string', 'max:120'],
+                'visa_applicants' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', 'integer', 'min:1'],
+                'visa_purpose' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', 'string', 'max:180'],
+                'visa_entry_type' => ['nullable', 'string', 'max:80'],
+                'visa_validity' => ['nullable', 'string', 'max:120'],
+                'visa_expected_travel_date' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', 'date'],
+                'visa_documents_submission_date' => ['nullable', 'date'],
+                'visa_processing_type' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', Rule::in(['Normal', 'Express', 'Super Express'])],
+                'visa_fee_embassy' => ['nullable', 'numeric', 'min:0'],
+                'visa_service_charge' => ['nullable', 'numeric', 'min:0'],
+                'visa_other_charge' => ['nullable', 'numeric', 'min:0'],
+                'visa_total_amount' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasVisa), 'nullable', 'numeric', 'min:0'],
+                'visa_supplier' => ['nullable', 'string', 'max:140'],
+                'visa_supplier_agent' => ['nullable', 'string', 'max:120'],
+                'visa_supplier_reference' => ['nullable', 'string', 'max:120'],
+                'visa_appointment_date' => ['nullable', 'date'],
+                'visa_submission_date' => ['nullable', 'date'],
+                'visa_decision_date' => ['nullable', 'date'],
+                'visa_passport_collection_date' => ['nullable', 'date'],
+                'hotel_name' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'string', 'max:180'],
+                'hotel_country' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'string', 'max:120'],
+                'hotel_city' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'string', 'max:120'],
+                'hotel_check_in_date' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'date'],
+                'hotel_check_out_date' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'date', 'after_or_equal:hotel_check_in_date'],
+                'hotel_nights' => ['nullable', 'integer', 'min:0'],
+                'hotel_rooms' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'integer', 'min:1'],
+                'hotel_room_type' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'string', 'max:120'],
+                'hotel_meal_plan' => ['nullable', 'string', 'max:120'],
+                'hotel_guest_type' => ['nullable', Rule::in(['Domestic', 'International'])],
+                'lead_guest_name' => ['nullable', 'string', 'max:160'],
+                'lead_guest_email' => ['nullable', 'email', 'max:160'],
+                'lead_guest_mobile' => ['nullable', 'string', 'max:80'],
+                'hotel_supplier' => ['nullable', 'string', 'max:140'],
+                'hotel_supplier_agent' => ['nullable', 'string', 'max:120'],
+                'hotel_supplier_reference' => ['nullable', 'string', 'max:120'],
+                'hotel_confirmation_no' => ['nullable', 'string', 'max:120'],
+                'hotel_voucher_no' => ['nullable', 'string', 'max:120'],
+                'hotel_room_charges' => ['nullable', 'numeric', 'min:0'],
+                'hotel_tax' => ['nullable', 'numeric', 'min:0'],
+                'hotel_service_charge' => ['nullable', 'numeric', 'min:0'],
+                'hotel_other_charges' => ['nullable', 'numeric', 'min:0'],
+                'hotel_total_amount' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasHotel), 'nullable', 'numeric', 'min:0'],
+                'transport_pickup_location' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasTransportation), 'nullable', 'string', 'max:180'],
+                'transport_dropoff_location' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasTransportation), 'nullable', 'string', 'max:180'],
+                'transport_pickup_date' => [Rule::requiredIf(fn (): bool => ! $partial && $bookingHasTransportation), 'nullable', 'date'],
+                'transport_pickup_time' => ['nullable', 'string', 'max:20'],
+                'transport_vehicle_type' => ['nullable', 'string', 'max:120'],
+                'transport_passenger_count' => ['nullable', 'integer', 'min:1'],
+                'transport_supplier' => ['nullable', 'string', 'max:140'],
+                'transport_supplier_reference' => ['nullable', 'string', 'max:120'],
+                'transport_cost' => ['nullable', 'numeric', 'min:0'],
+                'transport_service_charge' => ['nullable', 'numeric', 'min:0'],
+                'transport_total_amount' => ['nullable', 'numeric', 'min:0'],
+                'transport_notes' => ['nullable', 'string'],
+                'service_documents_note' => ['nullable', 'string'],
+                'agent_name' => [$sometimes, 'string', 'max:120'],
+                'booking_brand' => [$sometimes, 'string', 'max:120'],
+                'services' => [$sometimes, 'string', 'max:160'],
+                'package_title' => ['nullable', 'string', 'max:160'],
+                'destination' => ['nullable', 'string', 'max:120'],
+                'departure_date' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'date'],
+                'return_date' => [
+                    Rule::excludeIf(fn (): bool => ! $bookingHasFlight),
+                    Rule::requiredIf(fn (): bool => ! $partial
+                        && $bookingHasFlight
+                        && strcasecmp((string) $request->input('flight_type'), 'Return') === 0),
+                    'nullable',
+                    'date',
+                    'after_or_equal:departure_date',
+                ],
+                'pax' => ['nullable', 'integer', 'min:1'],
+                'status' => ['nullable', Rule::in(['Inquiry', 'Confirmed', 'Ticketed', 'Completed', 'Cancelled'])],
+                'total_amount' => ['nullable', 'numeric', 'min:0'],
+                'paid_amount' => ['nullable', 'numeric', 'min:0'],
+                'paying_by' => [$sometimes, Rule::notIn(['Select Payment Party']), 'string', 'max:100'],
+                'receipt_mode' => ['nullable', 'string', 'max:100'],
+                'due_date' => [$sometimes, 'date'],
+                'flight_supplier' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), Rule::notIn(['Select Booking Supplier']), 'nullable', 'string', 'max:120'],
+                'supplier_agent' => ['nullable', 'string', 'max:120'],
+                'supplier_reference' => ['nullable', 'string', 'max:120'],
+                'departure_airport' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'string', 'max:120'],
+                'destination_airport' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'string', 'max:120'],
+                'via' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'string', 'max:120'],
+                'flight_type' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), Rule::notIn(['Select Type']), 'nullable', 'string', 'max:80'],
+                'cabin_class' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), Rule::notIn(['Select Flight Class']), 'nullable', 'string', 'max:80'],
+                'airline' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), Rule::notIn(['Select Airline']), 'nullable', 'string', 'max:120'],
+                'airline_confirmation' => ['nullable', 'string', 'max:80'],
+                'pnr' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'string', 'max:80'],
+                'gds' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), Rule::notIn(['Select Booking GDS']), 'nullable', 'string', 'max:80'],
+                'pnr_expiry' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'date'],
+                'fare_expiry' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'date'],
+                'pnr_details' => ['nullable', 'string'],
+                'booking_note' => ['nullable', 'string'],
+                'ticket_cost' => ['nullable', 'numeric', 'min:0'],
+                'supplier_payable' => ['nullable', 'numeric', 'min:0'],
+                'basic_cost' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'tax_cost' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'apc_cost' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'safi_cost' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'additional_expenses' => ['nullable', 'numeric', 'min:0'],
+                'bank_fee' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'card_fee' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'apc_payable' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'misc_fee' => [Rule::excludeIf(fn (): bool => ! $bookingHasFlight), Rule::requiredIf(fn (): bool => ! $partial && $bookingHasFlight), 'nullable', 'numeric', 'min:0'],
+                'sale_price' => ['nullable', 'numeric', 'min:0'],
+                'passenger_title' => ['nullable', 'string', 'max:40'],
+                'passenger_first_name' => ['nullable', 'string', 'max:120'],
+                'passenger_middle_name' => ['nullable', 'string', 'max:120'],
+                'passenger_surname' => ['nullable', 'string', 'max:120'],
+                'passenger_dob' => ['nullable', 'date'],
+                'passenger_type' => ['nullable', 'string', 'max:40'],
+                'passenger_flight_total' => ['nullable', 'numeric', 'min:0'],
+                'passenger_hotel_total' => ['nullable', 'numeric', 'min:0'],
+                'passenger_cab_total' => ['nullable', 'numeric', 'min:0'],
+                'passenger_fee' => ['nullable', 'numeric', 'min:0'],
+                'passenger_total' => ['nullable', 'numeric', 'min:0'],
+                'passenger_rows' => ['nullable', 'string'],
+                'passengers' => ['nullable', 'array'],
+                'passengers.*.title' => ['nullable', 'string', 'max:40'],
+                'passengers.*.first_name' => ['nullable', 'string', 'max:120'],
+                'passengers.*.middle_name' => ['nullable', 'string', 'max:120'],
+                'passengers.*.surname' => ['nullable', 'string', 'max:120'],
+                'passengers.*.dob' => ['nullable', 'date'],
+                'passengers.*.passenger_type' => ['nullable', 'string', 'max:40'],
+                'passengers.*.flight_amount' => ['nullable', 'numeric', 'min:0'],
+                'passengers.*.hotel_amount' => ['nullable', 'numeric', 'min:0'],
+                'passengers.*.cab_amount' => ['nullable', 'numeric', 'min:0'],
+                'passengers.*.fee_amount' => ['nullable', 'numeric', 'min:0'],
+                'passengers.*.total_amount' => ['nullable', 'numeric', 'min:0'],
+                'passengers.*.details' => ['nullable', 'string'],
+                'payment_rows' => ['nullable', 'array', 'max:20'],
+                'payment_rows.*.method' => ['required', Rule::in(['Cash', 'Bank Transfer', 'Credit Card', 'Debit Card', 'Card Machine', 'Stripe', 'Square', 'Other', 'Card'])],
+                'payment_rows.*.amount' => ['required', 'numeric', 'gt:0', 'decimal:0,2'],
+                'payment_rows.*.payment_date' => ['required', 'date'],
+                'payment_rows.*.reference_note' => ['nullable', 'string', 'max:255'],
+                'payment_rows.*.card_holder_name' => ['nullable', 'string', 'max:120'],
+                'payment_rows.*.card_number' => ['nullable', 'string', 'max:30'],
+                'payment_rows.*.card_last4' => ['nullable', 'string', 'max:4'],
+                'payment_rows.*.card_expiry_month' => ['nullable', 'integer', 'between:1,12'],
+                'payment_rows.*.card_expiry_year' => ['nullable', 'integer', 'between:2020,2200'],
+                'payment_rows.*.payment_reference' => ['nullable', 'string', 'max:255'],
+            ],
+            'tasks' => [
+                'title' => [$sometimes, 'string', 'max:160'],
+                'related_to' => ['nullable', 'string', 'max:120'],
+                'assignee' => ['nullable', 'string', 'max:80'],
+                'due_date' => [$sometimes, 'date'],
+                'priority' => [$sometimes, Rule::in(['Low', 'Medium', 'High'])],
+                'status' => [$sometimes, Rule::in(['Open', 'In Progress', 'Done'])],
+            ],
+            'payments' => [
+                'invoice_no' => ['nullable', 'string', 'max:40'],
+                'customer_name' => [$sometimes, 'string', 'max:120'],
+                'booking_no' => [$sometimes, 'string', 'max:40', Rule::exists('bookings', 'booking_no')],
+                'amount' => [$sometimes, 'numeric', 'min:0'],
+                'customer_phone' => ['nullable', 'string', 'max:80'],
+                'customer_email' => ['nullable', 'email', 'max:160'],
+                'customer_address' => ['nullable', 'string', 'max:180'],
+                'customer_city' => ['nullable', 'string', 'max:120'],
+                'passport_no' => [$sometimes, 'string', 'max:80'],
+                'airline_confirmation' => ['nullable', 'string', 'max:80'],
+                'agent_name' => ['nullable', 'string', 'max:120'],
+                'departure_airport' => ['nullable', 'string', 'max:120'],
+                'destination_airport' => ['nullable', 'string', 'max:120'],
+                'departure_date' => ['nullable', 'date'],
+                'return_date' => ['nullable', 'date'],
+                'cabin_class' => ['nullable', 'string', 'max:80'],
+                'flight_type' => ['nullable', 'string', 'max:80'],
+                'airline' => ['nullable', 'string', 'max:120'],
+                'passenger_rows' => ['nullable', 'string'],
+                'booking_fee' => ['nullable', 'numeric', 'min:0'],
+                'amount_paid' => ['nullable', 'numeric', 'min:0'],
+                'due_date' => ['nullable', 'date'],
+                'method' => [$sometimes, Rule::in(['Cash', 'Bank', 'Card', 'Online', 'Bank Transfer', 'Credit Card', 'Debit Card', 'American Express'])],
+                'status' => [$sometimes, Rule::in(['Paid', 'Pending', 'Refunded'])],
+                'payment_date' => [$sometimes, 'date'],
+            ],
+            'airline-quotes' => [
+                'airline' => [$sometimes, 'string', 'max:120'],
+                'route' => [$sometimes, 'string', 'max:160'],
+                'price' => [$sometimes, 'numeric', 'min:0'],
+                'availability' => [$sometimes, Rule::in(['Available', 'Limited', 'Sold Out', 'On Request'])],
+                'quote_date' => [$sometimes, 'date'],
+            ],
+            'visa-cases' => [
+                'customer_name' => ['nullable', 'string', 'max:120'],
+                'documents' => ['nullable', 'string'],
+                'status' => [$sometimes, Rule::in(['Documents Pending', 'Submitted', 'Interview Scheduled', 'Approved', 'Rejected', 'On Hold'])],
+                'interview_date' => ['nullable', 'date'],
+                'notes' => ['nullable', 'string'],
+            ],
+            'commissions' => [
+                'agent_name' => [$sometimes, 'string', 'max:120'],
+                'booking_no' => ['nullable', 'string', 'max:80'],
+                'agent_commission' => ['nullable', 'numeric', 'min:0'],
+                'booking_commission' => ['nullable', 'numeric', 'min:0'],
+                'monthly_earnings' => ['nullable', 'numeric', 'min:0'],
+                'incentives' => ['nullable', 'numeric', 'min:0'],
+                'commission_month' => [$sometimes, 'string', 'max:20'],
+                'status' => [$sometimes, Rule::in(['Pending', 'Approved', 'Paid'])],
+                'notes' => ['nullable', 'string'],
+            ],
+        };
+
+        return $request->validate($rules);
+    }
+
+    private function authorizeResource(Request $request, string $resource, string $action): void
+    {
+        if (RbacService::can($request->user()?->role, $resource, $action)) {
+            return;
+        }
+
+        abort(403, 'You do not have permission to perform this CRM action.');
+    }
+
+    private function authorizeLeadAccess(Request $request, int $leadId): void
+    {
+        if ($request->user()?->canViewAllInquiries()) {
+            return;
+        }
+
+        $user = $request->user();
+        abort_unless(DB::table('crm_leads')->where('id', $leadId)
+            ->where('assigned_agent_id', $user->id)
+            ->exists(), 403, 'This lead is not assigned to you.');
+    }
+
+    private function userCanViewAllBookings(Request $request): bool
+    {
+        return in_array(RbacService::normalizeRole($request->user()?->role), ['Super Admin', 'Admin', 'Finance', 'Finance Team'], true);
+    }
+
+    private function scopeBookingsForUser($query, Request $request, string $alias = 'bookings'): void
+    {
+        if ($this->userCanViewAllBookings($request) || RbacService::normalizeRole($request->user()?->role) !== 'Agent') {
+            return;
+        }
+
+        $user = $request->user();
+        $table = $alias === 'bookings' ? 'bookings' : trim($alias, '`');
+        $query->where(function ($owned) use ($user, $alias, $table): void {
+            if (Schema::hasColumn($table, 'agent_name')) {
+                $owned->orWhere($alias.'.agent_name', $user?->name);
+            }
+            foreach (['agent_id', 'created_by', 'created_by_id', 'user_id', 'assigned_to'] as $column) {
+                if (Schema::hasColumn($table, $column)) {
+                    $owned->orWhere($alias.'.'.$column, $user?->id);
+                }
+            }
+            if (Schema::hasColumn($table, 'lead_id')) {
+                $owned->orWhereExists(function ($lead) use ($user, $alias): void {
+                    $lead->selectRaw('1')
+                        ->from('crm_leads')
+                        ->whereColumn('crm_leads.id', $alias.'.lead_id')
+                        ->where('crm_leads.assigned_agent_id', $user?->id);
+                });
+            }
+        });
+    }
+
+    private function filterAgentBookingRecords(Collection $records, Request $request): Collection
+    {
+        if ($this->userCanViewAllBookings($request) || RbacService::normalizeRole($request->user()?->role) !== 'Agent') {
+            return $records->values();
+        }
+
+        return $records->filter(fn ($record): bool => $this->bookingRecordBelongsToUser((array) $record, $request))->values();
+    }
+
+    private function filterAgentPaymentRecords(Collection $records, Request $request): Collection
+    {
+        if ($this->userCanViewAllBookings($request) || RbacService::normalizeRole($request->user()?->role) !== 'Agent') {
+            return $records->values();
+        }
+
+        return $records->filter(fn ($record): bool => $this->bookingRecordBelongsToUser((array) $record, $request))->values();
+    }
+
+    private function authorizeBookingAccess(Request $request, int $bookingId): void
+    {
+        if ($this->userCanViewAllBookings($request) || RbacService::normalizeRole($request->user()?->role) !== 'Agent') {
+            return;
+        }
+
+        $booking = DB::table('bookings')->where('id', $bookingId)->first();
+        abort_unless($booking && $this->bookingRecordBelongsToUser((array) $booking, $request), 403, 'This booking belongs to another agent.');
+    }
+
+    private function bookingRecordBelongsToUser(array $booking, Request $request): bool
+    {
+        $user = $request->user();
+        if (! $user) return false;
+
+        if (isset($booking['agent_name']) && (string) $booking['agent_name'] === (string) $user->name) return true;
+        foreach (['agent_id', 'created_by', 'created_by_id', 'user_id', 'assigned_to'] as $column) {
+            if (isset($booking[$column]) && (int) $booking[$column] === (int) $user->id) return true;
+        }
+
+        if (! empty($booking['lead_id'])) {
+            return DB::table('crm_leads')
+                ->where('id', $booking['lead_id'])
+                ->where('assigned_agent_id', $user->id)
+                ->exists();
+        }
+
+        return false;
+    }
+
+    private function applyAuthenticatedBookingOwner(array $data, Request $request, bool $forceForAgent = true): array
+    {
+        if (RbacService::normalizeRole($request->user()?->role) !== 'Agent') {
+            return $data;
+        }
+
+        if (Schema::hasColumn('bookings', 'agent_name') && ($forceForAgent || array_key_exists('agent_name', $data))) {
+            $data['agent_name'] = $request->user()?->name;
+        }
+        foreach (['agent_id', 'created_by', 'created_by_id', 'user_id'] as $column) {
+            if (Schema::hasColumn('bookings', $column)) {
+                $data[$column] = $request->user()?->id;
+            }
+        }
+
+        return $data;
+    }
+
+    private function normalizeRelationships(string $resource, array $data, ?array $passengerRows = null): array
+    {
+        return match ($resource) {
+            'bookings' => $this->normalizeBooking($data, $passengerRows),
+            'tasks' => $this->normalizeTask($data),
+            'payments' => $this->normalizePayment($data),
+            'visa-cases' => $this->normalizeVisaCase($data),
+            'commissions' => $this->normalizeCommission($data),
+            default => $data,
+        };
+    }
+
+    private function hydratePaymentRequest(Request $request, string $resource): void
+    {
+        if ($resource !== 'payments' || blank($request->input('booking_no'))) {
+            return;
+        }
+
+        $booking = DB::table('bookings')->where('booking_no', $request->input('booking_no'))->first();
+        if (! $booking) {
+            return;
+        }
+
+        $provided = array_filter(
+            $request->all(),
+            static fn (mixed $value): bool => $value !== null && $value !== ''
+        );
+
+        $request->merge(array_replace($this->paymentDataFromBooking((array) $booking), $provided));
+    }
+
+    private function enrichPaymentRecords(Collection $payments): Collection
+    {
+        $bookingIds = $payments->pluck('booking_id')->filter()->unique()->values();
+        $bookingNumbers = $payments->pluck('booking_no')->filter()->unique()->values();
+        $customerIds = $payments->pluck('customer_id')->filter()->unique()->values();
+
+        $bookings = DB::table('bookings')
+            ->whereIn('id', $bookingIds)
+            ->orWhereIn('booking_no', $bookingNumbers)
+            ->get();
+        $bookingsById = $bookings->keyBy('id');
+        $bookingsByNumber = $bookings->keyBy('booking_no');
+
+        $bookingCustomerIds = $bookings->pluck('customer_id')->filter();
+        $customers = DB::table('crm_customers')
+            ->whereIn('id', $customerIds->merge($bookingCustomerIds)->unique())
+            ->get()
+            ->keyBy('id');
+
+        return $payments->map(function (object $payment) use ($bookingsById, $bookingsByNumber, $customers): array {
+            $paymentData = (array) $payment;
+            $booking = $bookingsById->get($payment->booking_id)
+                ?? $bookingsByNumber->get($payment->booking_no);
+            $bookingData = $booking ? (array) $booking : [];
+            $bookingArchived = $booking && (
+                filled($booking->deleted_at ?? null)
+                || filled($booking->archived_at ?? null)
+                || in_array(strtolower((string) ($booking->status ?? '')), ['draft', 'deleted', 'archived'], true)
+            );
+            $customerId = $payment->customer_id ?? ($booking->customer_id ?? null);
+            $customer = $customerId ? $customers->get($customerId) : null;
+            $customerData = $customer ? [
+                'customer_name' => $customer->name,
+                'customer_phone' => $customer->phone,
+                'customer_email' => $customer->email,
+                'customer_city' => $customer->city,
+                'passport_no' => $customer->passport_no,
+            ] : [];
+            $storedPaymentData = array_filter(
+                $paymentData,
+                static fn (mixed $value): bool => $value !== null && $value !== ''
+            );
+
+            return array_replace(
+                $customerData,
+                $bookingData,
+                $booking ? $this->paymentDataFromBooking($bookingData) : [],
+                $storedPaymentData,
+                ['id' => $payment->id, 'booking_archived' => $bookingArchived]
+            );
+        });
+    }
+
+    private function paymentDataFromBooking(array $booking): array
+    {
+        if (! isset($booking['passengers']) && ! empty($booking['id']) && Schema::hasTable('booking_passengers')) {
+            $booking = $this->enrichBookingRecord($booking);
+        }
+        $passengerName = trim(implode(' ', array_filter([
+            $booking['passenger_title'] ?? null,
+            $booking['passenger_first_name'] ?? null,
+            $booking['passenger_middle_name'] ?? null,
+            $booking['passenger_surname'] ?? null,
+        ])));
+        $passengerRows = trim((string) ($booking['passenger_rows'] ?? ''));
+        if (($booking['passengers'] ?? []) !== []) {
+            $passengerRows = $this->passengerRowsText(array_map(fn (array $row): array => [
+                'title' => $row['title'] ?? null,
+                'first_name' => $row['first_name'] ?? null,
+                'middle_name' => $row['middle_name'] ?? null,
+                'surname' => $row['surname'] ?? null,
+                'total_amount' => $row['total_amount'] ?? 0,
+            ], $booking['passengers']));
+        }
+        if ($passengerRows === '' && $passengerName !== '') {
+            $passengerRows = $passengerName.'|'.number_format((float) ($booking['passenger_total'] ?? $booking['sale_price'] ?? 0), 2, '.', '');
+        }
+
+        return [
+            'booking_no' => $booking['booking_no'] ?? null,
+            'customer_name' => $booking['customer_name'] ?? null,
+            'customer_phone' => $booking['customer_phone'] ?? $booking['phone_no'] ?? null,
+            'customer_email' => $booking['customer_email'] ?? null,
+            'customer_address' => $booking['customer_address'] ?? null,
+            'customer_city' => trim(implode(' ', array_filter([$booking['customer_city'] ?? null, $booking['postal_code'] ?? null]))),
+            'airline_confirmation' => $booking['airline_confirmation'] ?? $booking['pnr'] ?? null,
+            'agent_name' => $booking['agent_name'] ?? null,
+            'departure_airport' => $booking['departure_airport'] ?? null,
+            'destination_airport' => $booking['destination_airport'] ?? null,
+            'departure_date' => $booking['departure_date'] ?? null,
+            'return_date' => $booking['return_date'] ?? null,
+            'cabin_class' => $booking['cabin_class'] ?? null,
+            'flight_type' => $booking['flight_type'] ?? null,
+            'airline' => $booking['airline'] ?? null,
+            'passenger_rows' => $passengerRows ?: null,
+            'amount' => $this->bookingSaleTotal($booking),
+            'booking_fee' => $booking['passenger_fee'] ?? 0,
+            'amount_paid' => $booking['paid_amount'] ?? 0,
+            'due_date' => $booking['due_date'] ?? null,
+            'method' => $booking['receipt_mode'] ?? null,
+            'payment_date' => now('Asia/Karachi')->toDateString(),
+        ];
+    }
+
+    private function sanitizeBookingServicePayload(Request $request): void
+    {
+        if (! $request->has('services')) {
+            return;
+        }
+
+        $services = collect(explode(',', strtolower((string) $request->input('services', ''))))
+            ->map(fn (string $service): string => trim($service))
+            ->filter();
+        $hasService = fn (string $service): bool => $services->contains(strtolower($service));
+        $hasFlight = $hasService('flight');
+        $hasVisa = $hasService('visa');
+        $hasHotel = $hasService('hotel');
+        $hasTransportation = $hasService('transportation') || $hasService('transport');
+
+        foreach ($this->bookingServiceFieldGroups() as $service => $fields) {
+            $selected = match ($service) {
+                'flight' => $hasFlight,
+                'visa' => $hasVisa,
+                'hotel' => $hasHotel,
+                'transportation' => $hasTransportation,
+            };
+
+            if ($selected) {
+                continue;
+            }
+
+            $request->merge(array_fill_keys($fields, null));
+        }
+    }
+
+    private function bookingServiceFieldGroups(): array
+    {
+        return [
+            'flight' => [
+                'departure_date', 'return_date', 'flight_supplier', 'supplier_agent', 'supplier_reference',
+                'departure_airport', 'destination_airport', 'via', 'flight_type', 'cabin_class', 'airline',
+                'airline_confirmation', 'pnr', 'gds', 'pnr_expiry', 'fare_expiry', 'pnr_details', 'ticket_cost',
+                'supplier_payable', 'basic_cost', 'tax_cost', 'apc_cost', 'safi_cost', 'additional_expenses',
+                'bank_fee', 'card_fee', 'apc_payable', 'misc_fee',
+            ],
+            'visa' => [
+                'visa_destination_country', 'visa_type', 'visa_applicants', 'visa_purpose', 'visa_entry_type',
+                'visa_validity', 'visa_expected_travel_date', 'visa_documents_submission_date', 'visa_processing_type',
+                'visa_fee_embassy', 'visa_service_charge', 'visa_other_charge', 'visa_total_amount', 'visa_supplier',
+                'visa_supplier_agent', 'visa_supplier_reference', 'visa_appointment_date', 'visa_submission_date',
+                'visa_decision_date', 'visa_passport_collection_date',
+            ],
+            'hotel' => [
+                'hotel_name', 'hotel_country', 'hotel_city', 'hotel_check_in_date', 'hotel_check_out_date',
+                'hotel_nights', 'hotel_rooms', 'hotel_room_type', 'hotel_meal_plan', 'hotel_guest_type',
+                'lead_guest_name', 'lead_guest_email', 'lead_guest_mobile', 'hotel_supplier', 'hotel_supplier_agent',
+                'hotel_supplier_reference', 'hotel_confirmation_no', 'hotel_voucher_no', 'hotel_room_charges',
+                'hotel_tax', 'hotel_service_charge', 'hotel_other_charges', 'hotel_total_amount',
+            ],
+            'transportation' => [
+                'transport_pickup_location', 'transport_dropoff_location', 'transport_pickup_date',
+                'transport_pickup_time', 'transport_vehicle_type', 'transport_passenger_count', 'transport_supplier',
+                'transport_supplier_reference', 'transport_cost', 'transport_service_charge', 'transport_total_amount',
+                'transport_notes',
+            ],
+        ];
+    }
+
+    private function normalizeBooking(array $data, ?array $passengerRows = null): array
+    {
+        $passengers = $passengerRows !== null ? $this->sanitizeBookingPassengers($passengerRows) : null;
+        if ($passengers !== null && $passengers !== []) {
+            $first = $passengers[0];
+            $data['passenger_title'] = $first['title'];
+            $data['passenger_first_name'] = $first['first_name'];
+            $data['passenger_middle_name'] = $first['middle_name'];
+            $data['passenger_surname'] = $first['surname'];
+            $data['passenger_dob'] = $first['dob'];
+            $data['passenger_type'] = $first['passenger_type'];
+            $data['passenger_flight_total'] = $first['flight_amount'];
+            $data['passenger_hotel_total'] = $first['hotel_amount'];
+            $data['passenger_cab_total'] = $first['cab_amount'];
+            $data['passenger_fee'] = $first['fee_amount'];
+            $data['passenger_total'] = $first['total_amount'];
+            $data['passenger_rows'] = $this->passengerRowsText($passengers);
+            $data['pax'] = count($passengers);
+            $data['sale_price'] = array_sum(array_map(fn (array $row): float => (float) $row['total_amount'], $passengers));
+            $data['total_amount'] = $data['sale_price'];
+        }
+
+        $bookingServices = collect(explode(',', strtolower((string) ($data['services'] ?? ''))))
+            ->map(fn (string $service): string => trim($service))
+            ->filter();
+        $hasService = fn (string $service): bool => $bookingServices->contains(strtolower($service));
+        $hasVisa = $hasService('visa');
+        $hasHotel = $hasService('hotel');
+        $hasTransportation = $hasService('transportation') || $hasService('transport');
+
+        foreach ([
+            ['selected' => $hasVisa, 'fields' => $this->bookingServiceFieldGroups()['visa']],
+            ['selected' => $hasHotel, 'fields' => $this->bookingServiceFieldGroups()['hotel']],
+            ['selected' => $hasTransportation, 'fields' => $this->bookingServiceFieldGroups()['transportation']],
+        ] as $serviceFieldGroup) {
+            if ($serviceFieldGroup['selected']) {
+                continue;
+            }
+
+            foreach ($serviceFieldGroup['fields'] as $field) {
+                if (array_key_exists($field, $data)) {
+                    $data[$field] = null;
+                }
+            }
+        }
+
+        if (blank($data['booking_no'] ?? null)) {
+            $data['booking_no'] = $this->nextBookingNumber();
+        }
+
+        if (blank($data['customer_name'] ?? null)) {
+            $data['customer_name'] = 'Walk-in Customer';
+        }
+
+        if (blank($data['package_title'] ?? null)) {
+            $data['package_title'] = $data['airline']
+                ?? $data['hotel_name']
+                ?? $data['visa_type']
+                ?? $data['services']
+                ?? 'Travel Service';
+        }
+
+        if (blank($data['destination'] ?? null)) {
+            $data['destination'] = $data['destination_airport']
+                ?? $data['visa_destination_country']
+                ?? $data['hotel_city']
+                ?? $data['transport_dropoff_location']
+                ?? 'Travel';
+        }
+
+        $data['booking_date'] = blank($data['booking_date'] ?? null) ? now()->toDateString() : $data['booking_date'];
+        $data['departure_date'] = blank($data['departure_date'] ?? null) ? $data['booking_date'] : $data['departure_date'];
+        if (blank($data['flight_type'] ?? null)) {
+            $data['flight_type'] = blank($data['return_date'] ?? null) ? 'One Way' : 'Return';
+        }
+        if (in_array(strtolower((string) ($data['flight_type'] ?? '')), ['one way', 'one-way', 'oneway'], true)) {
+            $data['return_date'] = null;
+        }
+        $data['pax'] = blank($data['pax'] ?? null) ? 1 : $data['pax'];
+        $data['status'] = blank($data['status'] ?? null) ? 'Inquiry' : $data['status'];
+
+        foreach ([
+            'total_amount',
+            'paid_amount',
+            'ticket_cost',
+            'supplier_payable',
+            'basic_cost',
+            'tax_cost',
+            'apc_cost',
+            'safi_cost',
+            'additional_expenses',
+            'bank_fee',
+            'card_fee',
+            'apc_payable',
+            'misc_fee',
+            'sale_price',
+            'passenger_flight_total',
+            'passenger_hotel_total',
+            'passenger_cab_total',
+            'passenger_fee',
+            'passenger_total',
+        ] as $moneyField) {
+            if (blank($data[$moneyField] ?? null)) {
+                $data[$moneyField] = 0;
+            }
+        }
+
+        $selectedServiceMoneyFields = [];
+        if ($hasVisa) {
+            $selectedServiceMoneyFields = array_merge($selectedServiceMoneyFields, ['visa_fee_embassy', 'visa_service_charge', 'visa_other_charge', 'visa_total_amount']);
+        }
+        if ($hasHotel) {
+            $selectedServiceMoneyFields = array_merge($selectedServiceMoneyFields, ['hotel_room_charges', 'hotel_tax', 'hotel_service_charge', 'hotel_other_charges', 'hotel_total_amount']);
+        }
+        if ($hasTransportation) {
+            $selectedServiceMoneyFields = array_merge($selectedServiceMoneyFields, ['transport_cost', 'transport_service_charge', 'transport_total_amount']);
+        }
+
+        foreach ($selectedServiceMoneyFields as $moneyField) {
+            if (blank($data[$moneyField] ?? null)) {
+                $data[$moneyField] = 0;
+            }
+        }
+
+        $serviceTotal = $this->bookingSaleTotal($data);
+        if ($serviceTotal > 0 && (float) ($data['sale_price'] ?? 0) <= 0) {
+            $data['sale_price'] = $serviceTotal;
+        }
+        if ($serviceTotal > 0 && (float) ($data['total_amount'] ?? 0) <= 0) {
+            $data['total_amount'] = $serviceTotal;
+        }
+        if ($serviceTotal > 0 && (float) ($data['passenger_total'] ?? 0) <= 0 && ($passengers === null || count($passengers) <= 1)) {
+            $data['passenger_total'] = $serviceTotal;
+        }
+        if (array_key_exists('customer_name', $data) && Schema::hasColumn('bookings', 'customer_id')) {
+            $data['customer_id'] = $this->upsertBookingCustomer($data);
+        }
+
+        if (array_key_exists('package_title', $data) && Schema::hasColumn('bookings', 'package_id')) {
+            $data['package_id'] = DB::table('travel_packages')->where('title', $data['package_title'])->value('id');
+        }
+
+        return $data;
+    }
+
+    private function syncBookingPassengers(array $booking, array $rows): void
+    {
+        if (! Schema::hasTable('booking_passengers') || empty($booking['id'])) {
+            return;
+        }
+
+        $safeRows = $this->sanitizeBookingPassengers($rows);
+        DB::table('booking_passengers')->where('booking_id', $booking['id'])->delete();
+        $now = now();
+
+        foreach ($safeRows as $row) {
+            DB::table('booking_passengers')->insert([
+                ...$row,
+                'booking_id' => $booking['id'],
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        }
+    }
+
+    private function sanitizeBookingPassengers(array $rows): array
+    {
+        $safeRows = [];
+        foreach ($rows as $row) {
+            $row = (array) $row;
+            $title = $this->cleanPassengerTitle($row['title'] ?? null);
+            $nameParts = [
+                $title,
+                $row['first_name'] ?? null,
+                $row['middle_name'] ?? null,
+                $row['surname'] ?? null,
+            ];
+            $hasName = trim(implode(' ', array_filter($nameParts))) !== '';
+            $hasAmounts = collect(['flight_amount', 'hotel_amount', 'cab_amount', 'fee_amount', 'total_amount'])
+                ->contains(fn (string $key): bool => (float) ($row[$key] ?? 0) > 0);
+            $hasDetails = filled($row['details'] ?? null);
+            if (! $hasName && ! $hasAmounts && ! $hasDetails) {
+                continue;
+            }
+
+            $flight = round((float) ($row['flight_amount'] ?? 0), 2);
+            $hotel = round((float) ($row['hotel_amount'] ?? 0), 2);
+            $cab = round((float) ($row['cab_amount'] ?? 0), 2);
+            $fee = round((float) ($row['fee_amount'] ?? 0), 2);
+            $total = round((float) ($row['total_amount'] ?? 0), 2);
+            if ($total <= 0) {
+                $total = round($flight + $hotel + $cab + $fee, 2);
+            }
+
+            $safeRows[] = [
+                'title' => $title,
+                'first_name' => $this->nullableString($row['first_name'] ?? null, 120),
+                'middle_name' => $this->nullableString($row['middle_name'] ?? null, 120),
+                'surname' => $this->nullableString($row['surname'] ?? null, 120),
+                'dob' => blank($row['dob'] ?? null) ? null : $row['dob'],
+                'passenger_type' => $this->cleanPassengerType($row['passenger_type'] ?? 'Adult'),
+                'flight_amount' => number_format($flight, 2, '.', ''),
+                'hotel_amount' => number_format($hotel, 2, '.', ''),
+                'cab_amount' => number_format($cab, 2, '.', ''),
+                'fee_amount' => number_format($fee, 2, '.', ''),
+                'total_amount' => number_format($total, 2, '.', ''),
+                'details' => filled($row['details'] ?? null) ? trim((string) $row['details']) : null,
+            ];
+        }
+
+        return $safeRows;
+    }
+
+    private function passengerRowsText(array $passengers): string
+    {
+        return implode("\n", array_map(function (array $passenger): string {
+            $name = trim(implode(' ', array_filter([
+                $this->cleanPassengerTitle($passenger['title'] ?? null),
+                $passenger['first_name'] ?? null,
+                $passenger['middle_name'] ?? null,
+                $passenger['surname'] ?? null,
+            ])));
+
+            return $name.'|'.number_format((float) ($passenger['total_amount'] ?? 0), 2, '.', '');
+        }, $passengers));
+    }
+
+    private function nullableString(mixed $value, int $max): ?string
+    {
+        $value = trim((string) $value);
+        return $value === '' ? null : mb_substr($value, 0, $max);
+    }
+
+    private function cleanPassengerTitle(mixed $value): ?string
+    {
+        $title = $this->nullableString($value, 40);
+
+        return $title !== null && strcasecmp($title, 'Title') === 0 ? null : $title;
+    }
+
+    private function cleanPassengerType(mixed $value): string
+    {
+        $type = strtolower(trim((string) ($value ?: 'Adult')));
+
+        return match ($type) {
+            'child', 'children' => 'Child',
+            'infant', 'infrant', 'infants' => 'Infant',
+            'youth', 'youths' => 'Youth',
+            default => 'Adult',
+        };
+    }
+
+
+    private function formatBookingManagerRow(array $booking, Request $request): array
+    {
+        $bookingId = (int) ($booking['id'] ?? 0);
+        $latestReceipt = null;
+        if ($bookingId > 0 && Schema::hasTable('booking_receipts')) {
+            $latestReceipt = DB::table('booking_receipts')
+                ->where('booking_id', $bookingId)
+                ->orderByDesc('created_at')
+                ->orderByDesc('id')
+                ->first();
+        }
+
+        $esign = null;
+        if ($bookingId > 0 && Schema::hasTable('esign_documents')) {
+            $esign = DB::table('esign_documents')
+                ->where('booking_id', $bookingId)
+                ->orderByDesc('created_at')
+                ->orderByDesc('id')
+                ->first();
+        }
+
+        $totalAmount = $this->bookingSaleTotal($booking);
+        $paidAmount = round((float) ($booking['total_paid'] ?? $booking['paid_amount'] ?? 0), 2);
+        $balance = max(0, $totalAmount - $paidAmount);
+        $services = trim((string) ($booking['services'] ?? $booking['service_type'] ?? '-'));
+        $destinationRoute = $this->bookingManagerDestination($booking);
+        $travelDate = $booking['departure_date']
+            ?? $booking['visa_expected_travel_date']
+            ?? $booking['hotel_check_in_date']
+            ?? $booking['transport_pickup_date']
+            ?? null;
+
+        $receiptId = $latestReceipt?->id;
+        $role = RbacService::normalizeRole($request->user()?->role);
+
+        return [
+            ...$booking,
+            'service_type' => $services ?: '-',
+            'destination_route' => $destinationRoute,
+            'travel_date' => $travelDate,
+            'booking_date' => $booking['booking_date'] ?? $booking['created_at'] ?? null,
+            'agent_name' => $booking['agent_name'] ?? $booking['assigned_agent_name'] ?? '-',
+            'manager_total_amount' => number_format($totalAmount, 2, '.', ''),
+            'manager_paid_amount' => number_format($paidAmount, 2, '.', ''),
+            'manager_balance' => number_format($balance, 2, '.', ''),
+            'receipt_no' => $latestReceipt?->receipt_no,
+            'receipt_status' => $latestReceipt?->status,
+            'receipt_view_url' => $receiptId ? url("/api/booking-receipts/{$receiptId}/view") : null,
+            'receipt_download_url' => $receiptId ? url("/api/booking-receipts/{$receiptId}/download") : null,
+            'invoice_status' => $latestReceipt ? ($balance <= 0.01 ? 'Paid' : 'Part paid') : ($balance > 0 ? 'Not issued' : 'Ready'),
+            'esign_status' => $esign?->status ?? 'Not sent',
+            'can_move_to_draft' => $role === 'Super Admin',
+            'can_delete' => $role === 'Super Admin',
+        ];
+    }
+
+    private function bookingManagerDestination(array $booking): string
+    {
+        $origin = trim((string) ($booking['departure_airport'] ?? $booking['origin'] ?? ''));
+        $destination = trim((string) ($booking['destination_airport'] ?? $booking['destination'] ?? ''));
+        if ($origin !== '' || $destination !== '') {
+            return trim($origin.' to '.$destination, ' to');
+        }
+
+        foreach (['visa_destination_country', 'hotel_city', 'hotel_country', 'transport_dropoff_location', 'transport_pickup_location'] as $column) {
+            $value = trim((string) ($booking[$column] ?? ''));
+            if ($value !== '') {
+                return $value;
+            }
+        }
+
+        return '-';
+    }
+
+    private function enrichBookingRecords(Collection $bookings): Collection
+    {
+        if ($bookings->isEmpty()) {
+            return $bookings;
+        }
+
+        $paymentRows = Schema::hasTable('booking_payment_rows')
+            ? DB::table('booking_payment_rows')
+                ->whereIn('booking_id', $bookings->pluck('id'))
+                ->orderBy('payment_date')
+                ->orderBy('id')
+                ->get()
+                ->groupBy('booking_id')
+            : collect();
+        $passengerRows = Schema::hasTable('booking_passengers')
+            ? DB::table('booking_passengers')
+                ->whereIn('booking_id', $bookings->pluck('id'))
+                ->orderBy('id')
+                ->get()
+                ->groupBy('booking_id')
+            : collect();
+
+        return $bookings->map(fn (object $booking): array => $this->appendBookingPaymentSummary(
+            $this->appendBookingPassengers((array) $booking, $passengerRows->get($booking->id, collect())->map(fn (object $row): array => $this->safePassengerRow((array) $row))->all()),
+            $paymentRows->get($booking->id, collect())->map(fn (object $row): array => $this->safePaymentRow((array) $row))->all()
+        ));
+    }
+
+    private function enrichBookingRecord(array $booking): array
+    {
+        if (empty($booking['id'])) {
+            return $booking;
+        }
+
+        $paymentRows = Schema::hasTable('booking_payment_rows')
+            ? DB::table('booking_payment_rows')
+                ->where('booking_id', $booking['id'])
+                ->orderBy('payment_date')
+                ->orderBy('id')
+                ->get()
+                ->map(fn (object $row): array => $this->safePaymentRow((array) $row))
+                ->all()
+            : [];
+        $passengerRows = Schema::hasTable('booking_passengers')
+            ? DB::table('booking_passengers')
+                ->where('booking_id', $booking['id'])
+                ->orderBy('id')
+                ->get()
+                ->map(fn (object $row): array => $this->safePassengerRow((array) $row))
+                ->all()
+            : [];
+
+        return $this->appendBookingPaymentSummary($this->appendBookingPassengers($booking, $passengerRows), $paymentRows);
+    }
+
+    private function syncBookingPaymentRows(array $booking, array $rows): array
+    {
+        if (! Schema::hasTable('booking_payment_rows')) {
+            return $booking;
+        }
+
+        $safeRows = [];
+        foreach ($rows as $index => $row) {
+            $safeRows[] = $this->sanitizeBookingPaymentRow((array) $row, $index, (int) $booking['id']);
+        }
+
+        DB::table('booking_payment_rows')->where('booking_id', $booking['id'])->delete();
+        $now = now();
+        foreach ($safeRows as $row) {
+            DB::table('booking_payment_rows')->insert([
+                ...$row,
+                'booking_id' => $booking['id'],
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+        }
+
+        $totalPaid = round(array_sum(array_map(fn (array $row): float => (float) $row['amount'], $safeRows)), 2);
+        $methods = implode(', ', array_values(array_unique(array_column($safeRows, 'method'))));
+        DB::table('bookings')->where('id', $booking['id'])->update([
+            'paid_amount' => $totalPaid,
+            'receipt_mode' => $methods ?: null,
+            'updated_at' => now(),
+        ]);
+
+        return $this->enrichBookingRecord($this->records->find('bookings', (int) $booking['id']) ?? $booking);
+    }
+
+    private function sanitizeBookingPaymentRow(array $row, int $index, int $bookingId): array
+    {
+        $method = (string) ($row['method'] ?? '');
+        $method = $method === 'Card' ? 'Credit Card' : $method;
+        $safe = [
+            'method' => $method,
+            'amount' => number_format((float) ($row['amount'] ?? 0), 2, '.', ''),
+            'payment_date' => $row['payment_date'] ?? now('Asia/Karachi')->toDateString(),
+            'reference_note' => filled($row['reference_note'] ?? null) ? trim((string) $row['reference_note']) : null,
+            'card_holder_name' => null,
+            'card_last4' => null,
+            'card_expiry_month' => null,
+            'card_expiry_year' => null,
+            'payment_reference' => filled($row['payment_reference'] ?? null) ? trim((string) $row['payment_reference']) : null,
+        ];
+
+        if (! in_array($method, ['Credit Card', 'Debit Card'], true)) {
+            return $safe;
+        }
+
+        $holder = trim((string) ($row['card_holder_name'] ?? ''));
+        $last4 = preg_replace('/\D+/', '', (string) ($row['card_last4'] ?? '')) ?: '';
+        if ($last4 === '') {
+            $last4 = substr(preg_replace('/\D+/', '', (string) ($row['card_number'] ?? '')) ?: '', -4);
+        }
+        $month = filled($row['card_expiry_month'] ?? null) ? (int) $row['card_expiry_month'] : null;
+        $year = filled($row['card_expiry_year'] ?? null) ? (int) $row['card_expiry_year'] : null;
+
+        if ($last4 === '' && filled($row['id'] ?? null)) {
+            $existing = DB::table('booking_payment_rows')
+                ->where('booking_id', $bookingId)
+                ->where('id', $row['id'])
+                ->whereIn('method', ['Card', 'Credit Card', 'Debit Card'])
+                ->first();
+            if ($existing) {
+                return [
+                    ...$safe,
+                    'card_holder_name' => $holder ?: $existing->card_holder_name,
+                    'card_last4' => $existing->card_last4,
+                    'card_expiry_month' => $month ?: $existing->card_expiry_month,
+                    'card_expiry_year' => $year ?: $existing->card_expiry_year,
+                    'payment_reference' => $safe['payment_reference'] ?: $existing->payment_reference,
+                ];
+            }
+        }
+
+        if ($holder === '' || strlen($last4) !== 4) {
+            throw ValidationException::withMessages([
+                "payment_rows.{$index}.card" => 'Enter card holder name and last 4 digits only. Do not enter full card number or CVC.',
+            ]);
+        }
+
+        if (($month !== null && ($month < 1 || $month > 12)) || ($year !== null && $year < 2020)) {
+            throw ValidationException::withMessages([
+                "payment_rows.{$index}.card_expiry" => 'Enter a valid optional card expiry month and year.',
+            ]);
+        }
+
+        return [
+            ...$safe,
+            'card_holder_name' => $holder,
+            'card_last4' => $last4,
+            'card_expiry_month' => $month,
+            'card_expiry_year' => $year,
+        ];
+    }
+
+    private function bookingSaleTotal(array $booking): float
+    {
+        $candidates = [
+            $booking['sale_price'] ?? null,
+            $booking['total_amount'] ?? null,
+        ];
+
+        $services = collect(explode(',', strtolower((string) ($booking['services'] ?? ''))))
+            ->map(fn (string $service): string => trim($service))
+            ->filter();
+
+        if ($services->contains('visa')) {
+            $candidates[] = $booking['visa_total_amount'] ?? null;
+        }
+
+        if ($services->contains('hotel')) {
+            $candidates[] = $booking['hotel_total_amount'] ?? null;
+        }
+
+        if ($services->contains('transportation') || $services->contains('transport')) {
+            $candidates[] = $booking['transport_total_amount'] ?? null;
+        }
+
+        if (($booking['passengers'] ?? []) !== []) {
+            $candidates[] = array_sum(array_map(fn (array $row): float => (float) ($row['total_amount'] ?? 0), $booking['passengers']));
+        }
+
+        $candidates[] = $booking['passenger_total'] ?? null;
+        $candidates[] = $booking['paid_amount'] ?? null;
+
+        foreach ($candidates as $candidate) {
+            $amount = round((float) ($candidate ?? 0), 2);
+            if ($amount > 0) {
+                return $amount;
+            }
+        }
+
+        return 0.0;
+    }
+
+    private function appendBookingPaymentSummary(array $booking, array $rows): array
+    {
+        $totalPaid = round(array_sum(array_map(fn (array $row): float => (float) ($row['amount'] ?? 0), $rows)), 2);
+        $saleTotal = $this->bookingSaleTotal($booking);
+
+        return [
+            ...$booking,
+            'payment_rows' => $rows,
+            'total_paid' => number_format($totalPaid, 2, '.', ''),
+            'remaining_balance' => number_format(max(0, $saleTotal - $totalPaid), 2, '.', ''),
+        ];
+    }
+
+    private function appendBookingPassengers(array $booking, array $rows): array
+    {
+        if ($rows === []) {
+            $legacyName = trim(implode(' ', array_filter([
+                $booking['passenger_title'] ?? null,
+                $booking['passenger_first_name'] ?? null,
+                $booking['passenger_middle_name'] ?? null,
+                $booking['passenger_surname'] ?? null,
+            ])));
+            if ($legacyName !== '') {
+                $rows[] = [
+                    'title' => $booking['passenger_title'] ?? null,
+                    'first_name' => $booking['passenger_first_name'] ?? null,
+                    'middle_name' => $booking['passenger_middle_name'] ?? null,
+                    'surname' => $booking['passenger_surname'] ?? null,
+                    'dob' => $booking['passenger_dob'] ?? null,
+                    'passenger_type' => $this->cleanPassengerType($booking['passenger_type'] ?? 'Adult'),
+                    'flight_amount' => $booking['passenger_flight_total'] ?? 0,
+                    'hotel_amount' => $booking['passenger_hotel_total'] ?? 0,
+                    'cab_amount' => $booking['passenger_cab_total'] ?? 0,
+                    'fee_amount' => $booking['passenger_fee'] ?? 0,
+                    'total_amount' => $booking['passenger_total'] ?? $booking['sale_price'] ?? 0,
+                    'details' => $booking['passenger_rows'] ?? null,
+                ];
+            }
+        }
+
+        return [
+            ...$booking,
+            'passengers' => $rows,
+        ];
+    }
+
+    private function safePaymentRow(array $row): array
+    {
+        $row['masked_card'] = filled($row['card_last4'] ?? null) ? '**** **** **** '.$row['card_last4'] : null;
+
+        return $row;
+    }
+
+    private function safePassengerRow(array $row): array
+    {
+        return [
+            'id' => $row['id'] ?? null,
+            'title' => $row['title'] ?? null,
+            'first_name' => $row['first_name'] ?? null,
+            'middle_name' => $row['middle_name'] ?? null,
+            'surname' => $row['surname'] ?? null,
+            'dob' => $row['dob'] ?? null,
+            'passenger_type' => $this->cleanPassengerType($row['passenger_type'] ?? 'Adult'),
+            'flight_amount' => $row['flight_amount'] ?? 0,
+            'hotel_amount' => $row['hotel_amount'] ?? 0,
+            'cab_amount' => $row['cab_amount'] ?? 0,
+            'fee_amount' => $row['fee_amount'] ?? 0,
+            'total_amount' => $row['total_amount'] ?? 0,
+            'details' => $row['details'] ?? null,
+        ];
+    }
+
+    private function redactCardInput(Request $request, ?array $rows): void
+    {
+        if ($rows === null) {
+            return;
+        }
+
+        $request->merge([
+            'payment_rows' => array_map(function (array $row): array {
+                unset($row['card_number'], $row['cvc']);
+
+                return $row;
+            }, $rows),
+        ]);
+    }
+
+    private function upsertBookingCustomer(array $data): ?int
+    {
+        $name = trim((string) ($data['customer_name'] ?? ''));
+        $email = strtolower(trim((string) ($data['customer_email'] ?? '')));
+        $phone = $this->normalizePhone((string) ($data['customer_phone'] ?? $data['phone_no'] ?? ''));
+
+        if ($name === '' || ($phone === '' && $email === '')) {
+            return $this->customerIdByName($name);
+        }
+
+        $suffix = $phone !== '' ? substr(preg_replace('/\D+/', '', $phone) ?? '', -8) : '';
+        $query = DB::table('crm_customers')->where(function ($customerQuery) use ($suffix, $email): void {
+            if ($suffix !== '') {
+                $customerQuery->where('phone', 'like', '%'.$suffix.'%');
+            }
+            if ($email !== '') {
+                $suffix !== ''
+                    ? $customerQuery->orWhereRaw('LOWER(email) = ?', [$email])
+                    : $customerQuery->whereRaw('LOWER(email) = ?', [$email]);
+            }
+        });
+
+        $existing = $query->first();
+        $customerData = [
+            'name' => $name,
+            'phone' => $phone ?: null,
+            'email' => $email ?: null,
+            'city' => $data['customer_city'] ?? null,
+            'updated_at' => now(),
+        ];
+
+        if ($existing) {
+            DB::table('crm_customers')->where('id', $existing->id)->update($customerData);
+
+            return (int) $existing->id;
+        }
+
+        return (int) DB::table('crm_customers')->insertGetId([
+            ...$customerData,
+            'customer_type' => 'Individual',
+            'lifetime_value' => 0,
+            'created_at' => now(),
+        ]);
+    }
+
+    private function normalizePhone(string $phone): string
+    {
+        $digits = preg_replace('/\D+/', '', $phone) ?? '';
+
+        return $digits === '' ? '' : '+'.$digits;
+    }
+
+    private function nextBookingNumber(): string
+    {
+        $max = DB::table('bookings')
+            ->where('booking_no', 'like', 'RR-%')
+            ->selectRaw("MAX(CAST(SUBSTRING(booking_no, 4) AS UNSIGNED)) as max_number")
+            ->value('max_number');
+
+        $next = max(1000, (int) $max) + 1;
+
+        do {
+            $bookingNo = 'RR-'.$next;
+            $exists = DB::table('bookings')->where('booking_no', $bookingNo)->exists();
+            $next++;
+        } while ($exists);
+
+        return $bookingNo;
+    }
+
+    private function normalizeTask(array $data): array
+    {
+        if (array_key_exists('related_to', $data)) {
+            if (Schema::hasColumn('crm_tasks', 'customer_id')) {
+                $data['customer_id'] = $this->customerIdByName((string) $data['related_to']);
+            }
+
+            if (Schema::hasColumn('crm_tasks', 'lead_id')) {
+                $data['lead_id'] = DB::table('crm_leads')->where('name', $data['related_to'])->value('id');
+            }
+        }
+
+        if (array_key_exists('assignee', $data) && Schema::hasColumn('crm_tasks', 'assignee_id')) {
+            $data['assignee_id'] = $this->userIdByName((string) $data['assignee']);
+        }
+
+        return $data;
+    }
+
+    private function normalizePayment(array $data): array
+    {
+        if (blank($data['invoice_no'] ?? null)) {
+            $data['invoice_no'] = $this->nextInvoiceNumber();
+        }
+
+        if (Schema::hasColumn('payments', 'customer_id')) {
+            $data['customer_id'] = $this->customerIdByContact(
+                (string) ($data['customer_name'] ?? ''),
+                (string) ($data['customer_email'] ?? ''),
+                (string) ($data['customer_phone'] ?? '')
+            );
+
+            if ($data['customer_id'] && filled($data['passport_no'] ?? null)) {
+                DB::table('crm_customers')->where('id', $data['customer_id'])->update([
+                    'passport_no' => $data['passport_no'],
+                    'updated_at' => now(),
+                ]);
+            }
+        }
+
+        if (array_key_exists('booking_no', $data) && Schema::hasColumn('payments', 'booking_id')) {
+            $data['booking_id'] = DB::table('bookings')->where('booking_no', $data['booking_no'])->value('id');
+        }
+
+        if (array_key_exists('agent_name', $data) && Schema::hasColumn('payments', 'agent_id')) {
+            $data['agent_id'] = $this->userIdByName((string) $data['agent_name']);
+        }
+
+        return $data;
+    }
+
+    private function nextInvoiceNumber(): string
+    {
+        $prefix = 'INV-'.now('Asia/Karachi')->format('Y').'-';
+        $start = strlen($prefix) + 1;
+
+        $max = DB::table('payments')
+            ->where('invoice_no', 'like', $prefix.'%')
+            ->selectRaw("MAX(CAST(SUBSTRING(invoice_no, {$start}) AS UNSIGNED)) as max_number")
+            ->value('max_number');
+
+        $next = max(5000, (int) $max) + 1;
+
+        do {
+            $invoiceNo = $prefix.$next;
+            $exists = DB::table('payments')->where('invoice_no', $invoiceNo)->exists();
+            $next++;
+        } while ($exists);
+
+        return $invoiceNo;
+    }
+
+    private function normalizeVisaCase(array $data): array
+    {
+        if (array_key_exists('customer_name', $data) && Schema::hasColumn('visa_cases', 'customer_id')) {
+            $data['customer_id'] = $this->customerIdByName((string) $data['customer_name']);
+        }
+
+        return $data;
+    }
+
+    private function normalizeCommission(array $data): array
+    {
+        if (array_key_exists('agent_name', $data) && Schema::hasColumn('commissions', 'user_id')) {
+            $data['user_id'] = $this->userIdByName((string) $data['agent_name']);
+        }
+
+        if (array_key_exists('booking_no', $data) && Schema::hasColumn('commissions', 'booking_id')) {
+            $data['booking_id'] = DB::table('bookings')->where('booking_no', $data['booking_no'])->value('id');
+        }
+
+        return $data;
+    }
+
+    private function customerIdByName(string $name): ?int
+    {
+        if ($name === '') {
+            return null;
+        }
+
+        $id = DB::table('crm_customers')->where('name', $name)->value('id');
+
+        return $id ? (int) $id : null;
+    }
+
+    private function customerIdByContact(string $name, string $email, string $phone): ?int
+    {
+        $phoneSuffix = substr(preg_replace('/\D+/', '', $phone) ?? '', -8);
+
+        if ($name === '' && $email === '' && $phoneSuffix === '') {
+            return null;
+        }
+
+        $id = DB::table('crm_customers')
+            ->where(function ($query) use ($name, $email, $phoneSuffix): void {
+                if ($name !== '') {
+                    $query->where('name', $name);
+                }
+
+                if ($email !== '') {
+                    $name === '' ? $query->where('email', $email) : $query->orWhere('email', $email);
+                }
+
+                if ($phoneSuffix !== '') {
+                    ($name === '' && $email === '')
+                        ? $query->where('phone', 'like', '%'.$phoneSuffix.'%')
+                        : $query->orWhere('phone', 'like', '%'.$phoneSuffix.'%');
+                }
+            })
+            ->value('id');
+
+        return $id ? (int) $id : null;
+    }
+
+    private function userIdByName(string $name): ?int
+    {
+        if ($name === '') {
+            return null;
+        }
+
+        $id = DB::table('users')->where('name', $name)->value('id');
+
+        return $id ? (int) $id : null;
+    }
+}

@@ -1,0 +1,331 @@
+/* RR_ESIGN_RESPONSIVE_TABLE_V1 */
+
+.esign-table-card {
+    min-width: 0;
+    overflow: hidden;
+}
+
+.esign-table-wrap {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: visible;
+    overscroll-behavior-inline: contain;
+    scrollbar-gutter: stable;
+    -webkit-overflow-scrolling: touch;
+}
+
+.esign-table-wrap table {
+    width: 100%;
+    min-width: 1460px !important;
+    table-layout: fixed;
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+.esign-table-wrap th,
+.esign-table-wrap td {
+    min-width: 0;
+    padding: 14px 12px;
+    vertical-align: top;
+    white-space: normal;
+    word-break: normal !important;
+    overflow-wrap: normal !important;
+    hyphens: none;
+    line-height: 1.42;
+}
+
+.esign-table-wrap th {
+    white-space: nowrap;
+    word-break: keep-all !important;
+    overflow-wrap: normal !important;
+    font-size: 12px;
+    line-height: 1.2;
+}
+
+.esign-table-wrap th:nth-child(1),
+.esign-table-wrap td:nth-child(1) {
+    width: 170px;
+}
+
+.esign-table-wrap th:nth-child(2),
+.esign-table-wrap td:nth-child(2) {
+    width: 145px;
+}
+
+.esign-table-wrap th:nth-child(3),
+.esign-table-wrap td:nth-child(3) {
+    width: 230px;
+}
+
+.esign-table-wrap th:nth-child(4),
+.esign-table-wrap td:nth-child(4) {
+    width: 220px;
+}
+
+.esign-table-wrap th:nth-child(5),
+.esign-table-wrap td:nth-child(5) {
+    width: 130px;
+}
+
+.esign-table-wrap th:nth-child(6),
+.esign-table-wrap td:nth-child(6) {
+    width: 145px;
+}
+
+.esign-table-wrap th:nth-child(7),
+.esign-table-wrap td:nth-child(7),
+.esign-table-wrap th:nth-child(8),
+.esign-table-wrap td:nth-child(8) {
+    width: 105px;
+}
+
+.esign-table-wrap th:nth-child(9),
+.esign-table-wrap td:nth-child(9) {
+    width: 310px;
+}
+
+.esign-table-wrap td > strong,
+.esign-table-wrap td > small,
+.esign-table-wrap td:nth-child(1) strong,
+.esign-table-wrap td:nth-child(1) small,
+.esign-table-wrap td:nth-child(2) small,
+.esign-table-wrap td:nth-child(3) strong,
+.esign-table-wrap td:nth-child(3) small {
+    display: block;
+    max-width: 100%;
+}
+
+.esign-table-wrap td > strong,
+.esign-table-wrap td:nth-child(1) strong,
+.esign-table-wrap td:nth-child(3) strong {
+    color: #0f172a;
+    font-weight: 800;
+    line-height: 1.32;
+}
+
+.esign-table-wrap td > small,
+.esign-table-wrap td:nth-child(1) small,
+.esign-table-wrap td:nth-child(2) small,
+.esign-table-wrap td:nth-child(3) small {
+    margin-top: 4px;
+    color: #64748b;
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.esign-table-wrap td:nth-child(1) strong,
+.esign-table-wrap td:nth-child(2),
+.esign-table-wrap td:nth-child(3) strong {
+    overflow-wrap: break-word !important;
+}
+
+.esign-table-wrap td:nth-child(3) small,
+.esign-attachment-list a,
+.esign-attachment-list span {
+    overflow-wrap: anywhere !important;
+    word-break: normal !important;
+}
+
+.esign-table-wrap td:nth-child(7),
+.esign-table-wrap td:nth-child(8) {
+    white-space: nowrap;
+    word-break: keep-all !important;
+    overflow-wrap: normal !important;
+}
+
+.esign-table-wrap .esign-status-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    max-width: 100%;
+    white-space: nowrap;
+    word-break: keep-all !important;
+    overflow-wrap: normal !important;
+    line-height: 1.15;
+}
+
+.esign-attachment-list {
+    display: grid;
+    gap: 7px;
+    min-width: 0;
+}
+
+.esign-attachment-list > strong {
+    display: block;
+    color: #0f172a;
+}
+
+.esign-attachment-list > span {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
+    padding: 7px 9px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    border-radius: 12px;
+    background: #f8fafc;
+}
+
+.esign-attachment-list a {
+    min-width: 0;
+    color: #0f766e;
+    font-size: 12px;
+    line-height: 1.4;
+}
+
+.esign-row-actions {
+    display: flex;
+    align-items: center;
+    align-content: flex-start;
+    flex-wrap: wrap;
+    gap: 7px;
+    min-width: 0 !important;
+}
+
+.esign-row-actions .table-action-button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    gap: 5px;
+    min-height: 36px;
+    max-width: none;
+    padding: 8px 10px;
+    border-radius: 10px;
+    white-space: nowrap !important;
+    word-break: keep-all !important;
+    overflow-wrap: normal !important;
+    line-height: 1.1;
+}
+
+@media (max-width: 1180px) {
+    .esign-table-wrap table {
+        min-width: 1380px !important;
+    }
+
+    .esign-table-wrap th,
+    .esign-table-wrap td {
+        padding: 12px 10px;
+    }
+}
+
+@media (max-width: 900px) {
+    .esign-table-card {
+        overflow: visible;
+    }
+
+    .esign-table-wrap {
+        overflow: visible;
+    }
+
+    .esign-table-wrap table,
+    .esign-table-wrap thead,
+    .esign-table-wrap tbody,
+    .esign-table-wrap tr,
+    .esign-table-wrap th,
+    .esign-table-wrap td {
+        display: block;
+        width: 100% !important;
+        min-width: 0 !important;
+        max-width: none !important;
+    }
+
+    .esign-table-wrap table {
+        border: 0;
+    }
+
+    .esign-table-wrap thead {
+        position: absolute;
+        width: 1px !important;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+    }
+
+    .esign-table-wrap tbody {
+        display: grid;
+        gap: 14px;
+    }
+
+    .esign-table-wrap tbody tr {
+        overflow: hidden;
+        border: 1px solid rgba(148, 163, 184, 0.3);
+        border-radius: 16px;
+        background: #ffffff;
+        box-shadow: 0 12px 30px rgba(15, 23, 42, 0.07);
+    }
+
+    .esign-table-wrap tbody td {
+        position: relative;
+        display: grid;
+        grid-template-columns: minmax(105px, 32%) minmax(0, 1fr);
+        align-items: start;
+        gap: 12px;
+        min-height: 48px;
+        padding: 12px 14px;
+        border: 0;
+        border-bottom: 1px solid rgba(226, 232, 240, 0.95);
+        text-align: left;
+        white-space: normal;
+    }
+
+    .esign-table-wrap tbody td:last-child {
+        border-bottom: 0;
+    }
+
+    .esign-table-wrap tbody td::before {
+        color: #64748b;
+        font-size: 10px;
+        font-weight: 900;
+        letter-spacing: 0.06em;
+        line-height: 1.35;
+        text-transform: uppercase;
+    }
+
+    .esign-table-wrap tbody td:nth-child(1)::before { content: "Document"; }
+    .esign-table-wrap tbody td:nth-child(2)::before { content: "Booking"; }
+    .esign-table-wrap tbody td:nth-child(3)::before { content: "Recipient"; }
+    .esign-table-wrap tbody td:nth-child(4)::before { content: "Attachments"; }
+    .esign-table-wrap tbody td:nth-child(5)::before { content: "Status"; }
+    .esign-table-wrap tbody td:nth-child(6)::before { content: "Email"; }
+    .esign-table-wrap tbody td:nth-child(7)::before { content: "Sent"; }
+    .esign-table-wrap tbody td:nth-child(8)::before { content: "Signed"; }
+    .esign-table-wrap tbody td:nth-child(9)::before { content: "Actions"; }
+
+    .esign-table-wrap tbody td.esign-empty {
+        display: block;
+        padding: 22px 16px;
+        text-align: center;
+    }
+
+    .esign-table-wrap tbody td.esign-empty::before {
+        content: none;
+    }
+
+    .esign-row-actions {
+        justify-content: flex-start;
+    }
+}
+
+@media (max-width: 560px) {
+    .esign-table-wrap tbody td {
+        grid-template-columns: 1fr;
+        gap: 6px;
+        padding: 12px;
+    }
+
+    .esign-table-wrap tbody td::before {
+        margin-bottom: 1px;
+    }
+
+    .esign-row-actions .table-action-button {
+        min-height: 34px;
+        padding: 7px 9px;
+        font-size: 12px;
+    }
+}

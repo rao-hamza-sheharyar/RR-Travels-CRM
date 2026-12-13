@@ -1,0 +1,46 @@
+{
+    "$schema": "https://www.schemastore.org/package.json",
+    "private": true,
+    "type": "module",
+    "description": "RR Travels CRM developed by Codaventra Labs.",
+    "author": "Codaventra Labs, represented by Shehroz Malik",
+    "scripts": {
+        "build": "vite build --configLoader runner",
+        "dev": "vite --configLoader runner",
+        "lint": "eslint resources/js",
+        "typecheck": "tsc --noEmit -p jsconfig.json",
+        "test:e2e": "playwright test",
+        "test:e2e:headed": "playwright test --headed",
+        "test:e2e:report": "playwright show-report"
+    },
+    "devDependencies": {
+        "@eslint/js": "^9.39.1",
+        "@playwright/test": "^1.57.0",
+        "@tailwindcss/vite": "^4.0.0",
+        "axios": "^1.11.0",
+        "concurrently": "^9.0.1",
+        "eslint": "^9.39.1",
+        "eslint-plugin-react-hooks": "^7.0.1",
+        "globals": "^16.5.0",
+        "laravel-vite-plugin": "^2.0.0",
+        "tailwindcss": "^4.0.0",
+        "typescript": "^5.9.3",
+        "vite": "^7.0.7"
+    },
+    "dependencies": {
+        "@laravel/passkeys": "0.4.0",
+        "@tesseract.js-data/eng": "1.0.0",
+        "@vitejs/plugin-react": "^5.2.0",
+        "html-to-image": "1.11.13",
+        "html2canvas": "1.4.1",
+        "html5-qrcode": "^2.3.8",
+        "jszip": "3.10.1",
+        "lucide-react": "^1.16.0",
+        "qrcode": "^1.5.4",
+        "react": "^19.2.6",
+        "react-dom": "^19.2.6",
+        "socket.io": "^4.8.1",
+        "socket.io-client": "^4.8.1",
+        "tesseract.js": "5.1.1"
+    }
+}

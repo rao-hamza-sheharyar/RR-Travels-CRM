@@ -1,0 +1,77 @@
+name: Telnyx Omnichannel Tests
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo_sqlite, openssl, sodium
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: composer install --no-interaction --prefer-dist --no-progress
+      - run: cp .env.example .env
+      - run: php artisan key:generate
+      - run: touch database/database.sqlite
+      - run: php -l app/Console/Commands/PurgeExpiredTelnyxCallRecordings.php
+      - run: php -l app/Console/Commands/ProvisionTelnyxAgentTeam.php
+      - run: php -l app/Http/Controllers/CallRecordingController.php
+      - run: php -l app/Http/Controllers/TelnyxAgentPhoneController.php
+      - run: php -l app/Http/Controllers/TelnyxGlobalPhoneController.php
+      - run: php -l app/Http/Controllers/TelnyxWebhookController.php
+      - run: php -l app/Http/Controllers/TelnyxWhatsappController.php
+      - run: php -l app/Http/Middleware/InjectTelnyxGlobalPhone.php
+      - run: php -l app/Http/Middleware/NormalizeLeadWorkspaceProviderStatus.php
+      - run: php -l app/Jobs/DownloadTelnyxCallRecording.php
+      - run: php -l app/Jobs/ProcessTelnyxWebhook.php
+      - run: php -l app/Services/CallRecordingAuditService.php
+      - run: php -l app/Services/CallRecordingStorageService.php
+      - run: php -l app/Services/TelnyxAdvancedContactCenterService.php
+      - run: php -l app/Services/TelnyxAgentSelector.php
+      - run: php -l app/Services/TelnyxCallControlClient.php
+      - run: php -l app/Services/TelnyxCallRecordingService.php
+      - run: php -l app/Services/TelnyxContactCenterService.php
+      - run: php -l app/Services/TelnyxMessagingService.php
+      - run: php -l app/Services/TelnyxVoiceService.php
+      - run: php -l app/Services/TelnyxWebhookProcessor.php
+      - run: php -l app/Services/TelnyxWebhookVerifier.php
+      - run: php -l app/Services/TelnyxWhatsappAutoAssignmentService.php
+      - run: php -l bootstrap/app.php
+      - run: php -l config/telnyx.php
+      - run: php -l database/migrations/2026_07_21_160000_create_telnyx_webhook_events.php
+      - run: php -l database/migrations/2026_07_22_120000_create_telnyx_call_recording_privacy_tables.php
+      - run: php -l database/migrations/2026_07_22_170000_create_telnyx_contact_center_tables.php
+      - run: php -l database/migrations/2026_07_23_010000_add_telnyx_parallel_ring_and_transfers.php
+      - run: php -l routes/telnyx.php
+      - run: php -l tests/Feature/TelnyxOmnichannelTest.php
+      - run: php -l tests/Feature/TelnyxLeadWorkspaceProviderStatusTest.php
+      - run: php -l tests/Feature/TelnyxCallRecordingPrivacyTest.php
+      - run: php -l tests/Feature/TelnyxRecordingDeletionAuditTest.php
+      - run: php -l tests/Feature/TelnyxContactCenterArchitectureTest.php
+      - run: php -l tests/Feature/TelnyxAgentPhonePageTest.php
+      - run: php -l tests/Feature/TelnyxGlobalRingTransferTest.php
+      - run: php -l tests/Feature/TelnyxAssistedTransferSuccessTest.php
+      - run: php -l tests/Feature/TelnyxGlobalPhoneShellVisibilityTest.php
+      - run: php -l tests/Feature/TelnyxTelephonyTokenResponseTest.php
+      - run: php -l tests/Feature/TelnyxBrowserAudioBootstrapTest.php
+      - run: node --check public/js/telnyx-csrf-recovery.js
+      - run: node --check public/js/telnyx-webrtc-bootstrap.js
+      - run: node --check public/js/telnyx-global-phone.js
+      - run: php artisan test tests/Feature/TelnyxOmnichannelTest.php tests/Feature/TelnyxLeadWorkspaceProviderStatusTest.php tests/Feature/TelnyxCallRecordingPrivacyTest.php tests/Feature/TelnyxRecordingDeletionAuditTest.php tests/Feature/TelnyxContactCenterArchitectureTest.php tests/Feature/TelnyxAgentPhonePageTest.php tests/Feature/TelnyxGlobalRingTransferTest.php tests/Feature/TelnyxAssistedTransferSuccessTest.php tests/Feature/TelnyxGlobalPhoneShellVisibilityTest.php tests/Feature/TelnyxTelephonyTokenResponseTest.php tests/Feature/TelnyxBrowserAudioBootstrapTest.php --testdox
+        env:
+          APP_ENV: testing
+          DB_CONNECTION: sqlite
+          DB_DATABASE: database/database.sqlite
+          CACHE_STORE: array
+          SESSION_DRIVER: array
+          QUEUE_CONNECTION: sync
